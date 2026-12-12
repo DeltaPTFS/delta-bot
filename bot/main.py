@@ -2326,6 +2326,10 @@ intents = discord.Intents.default()
 intents.members = True
 intents.message_content = True
 intents.moderation = True
+intents.invites = True
+intents.voice_states = True
+intents.auto_moderation_configuration = True
+intents.auto_moderation_execution = True
 
 
 class DeltaCommandTree(app_commands.CommandTree):
@@ -2351,6 +2355,7 @@ class DeltaBot(commands.Bot):
             help_command=None,
             tree_cls=DeltaCommandTree,
         )
+        self._automod_deletions: set[int] = set()
         self._dm_prompted_users: set[int] = set()
         # Runtime ticket sanctions. Values are (kind, UNIX expiry); None expiry is permanent.
         self.ticket_restrictions: dict[int, tuple[str, float | None]] = {}
@@ -2600,11 +2605,14 @@ class DeltaBot(commands.Bot):
         color: int = DELTA_BLUE,
     ) -> None:
         """Send a server event to the configured logs channel without disrupting it."""
-        channel = self.get_channel(TRANSCRIPT_CHANNEL_ID)
-        if not isinstance(channel, discord.TextChannel):
-            log.warning("Could not write %s log: channel %s is unavailable.", title, TRANSCRIPT_CHANNEL_ID)
+        guild = self.get_guild(GUILD_ID)
+        if guild is None:
             return
-        embed = discord.Embed(title=title, description=description, color=color)
+        channel = await _resolve_ticket_close_logs(guild)
+        if not isinstance(channel, discord.TextChannel) or channel.guild.id != GUILD_ID or channel.permissions_for(guild.default_role).view_channel:
+            log.warning('Server log destination unavailable or public: %s', title)
+            return
+        embed = discord.Embed(title=title[:256], description=description[:4096], color=color)
         embed.set_footer(text=FOOTER_TEXT)
         embed.timestamp = discord.utils.utcnow()
         try:
@@ -2650,6 +2658,61 @@ class DeltaBot(commands.Bot):
         )
         return True
 
+    async def on_audit_log_entry_create(self, entry: discord.AuditLogEntry) -> None:
+        """Discord audit events supply authoritative moderator attribution."""
+        if entry.guild.id != GUILD_ID:
+            return
+        action = entry.action.name
+        # Message deletes have separate gateway logs; this records the moderator action.
+        target = entry.target
+        actor = entry.user
+        details = [
+            f"**Action:** {action.replace('_', ' ').title()}",
+            f"**Target:** {target} (`{getattr(target, 'id', 'Unknown')}`)",
+            f"**Executed by:** {actor or 'Unknown'} (`{getattr(actor, 'id', 'Unknown')}`)",
+            f"**Reason:** {entry.reason or 'Not provided'}",
+            f"**Audit entry:** `{entry.id}`",
+        ]
+        for label, diff in (("Before", entry.before), ("After", entry.after)):
+            changes = ", ".join(f"{key}: {value}" for key, value in diff)
+            if changes:
+                details.append(f"**{label}:** {changes[:900]}")
+        await self._send_server_log("Audit — " + action.replace('_', ' ').title(), "\n".join(details),
+                                    color=DELTA_RED if any(x in action for x in ('delete','kick','ban','prune')) else DELTA_BLUE)
+
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
+        if payload.guild_id != GUILD_ID:
+            return
+        await self._send_server_log("Messages Bulk Deleted",
+            f"**Channel:** <#{payload.channel_id}>\n**Count:** {len(payload.message_ids)}\n"
+            + "**Message IDs:** " + ", ".join(str(x) for x in sorted(payload.message_ids))[:3000],
+            color=DELTA_RED)
+
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
+        if payload.guild_id != GUILD_ID or payload.cached_message is not None or "content" not in payload.data:
+            return
+        if payload.data.get("author", {}).get("bot"):
+            return
+        await self._send_server_log("Message Edited (uncached)",
+            f"**Channel:** <#{payload.channel_id}>\n**Message ID:** `{payload.message_id}`\n"
+            f"**Before:** Unavailable\n**After:** {safe_log_text(payload.data['content'] or '')}")
+
+    async def on_automod_action(self, execution: discord.AutoModAction) -> None:
+        if execution.guild_id != GUILD_ID:
+            return
+        await self._send_server_log("Discord AutoMod Action",
+            f"**Member:** <@{execution.user_id}>\n**Rule ID:** `{execution.rule_id}`\n"
+            f"**Action:** {execution.action}\n**Channel:** <#{execution.channel_id}>",
+            color=DELTA_RED)
+
+    async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState) -> None:
+        if member.guild.id != GUILD_ID or before.channel == after.channel:
+            return
+        await self._send_server_log("Voice Channel Changed",
+            f"**Member:** {member.mention} (`{member.id}`)\n"
+            f"**From:** {before.channel.mention if before.channel else 'Disconnected'}\n"
+            f"**To:** {after.channel.mention if after.channel else 'Disconnected'}")
+
     async def on_member_join(self, member: discord.Member) -> None:
         if member.guild.id == GUILD_ID:
             await self._send_server_log(
@@ -2662,7 +2725,8 @@ class DeltaBot(commands.Bot):
         if member.guild.id == GUILD_ID:
             await self._send_server_log(
                 "Member Left",
-                f"**Member:** {member} (`{member.id}`)",
+                f"**Member:** {member} (`{member.id}`)\n"
+                "**Note:** See audit entry for any kick or ban; departure alone does not establish cause.",
                 color=DELTA_RED,
             )
 
@@ -2713,7 +2777,7 @@ class DeltaBot(commands.Bot):
         if (
             before.guild is None
             or before.guild.id != GUILD_ID
-            or before.author.bot
+            or before.channel.id in {SERVER_LOG_CHANNEL_ID, TRANSCRIPT_CHANNEL_ID}
             or before.content == after.content
         ):
             return
@@ -2732,7 +2796,7 @@ class DeltaBot(commands.Bot):
         if message.id in self._automod_deletions:
             self._automod_deletions.discard(message.id)
             return
-        if message.guild is None or message.guild.id != GUILD_ID or message.author.bot:
+        if message.guild is None or message.guild.id != GUILD_ID or message.channel.id in {SERVER_LOG_CHANNEL_ID, TRANSCRIPT_CHANNEL_ID}:
             return
         await self._send_server_log(
             "Message Deleted",
@@ -2744,7 +2808,7 @@ class DeltaBot(commands.Bot):
 
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
         """Record uncached deletions that do not produce on_message_delete."""
-        if payload.cached_message is not None or payload.guild_id != GUILD_ID:
+        if payload.cached_message is not None or payload.guild_id != GUILD_ID or payload.channel_id in {SERVER_LOG_CHANNEL_ID, TRANSCRIPT_CHANNEL_ID}:
             return
         if payload.message_id in self._automod_deletions:
             self._automod_deletions.discard(payload.message_id)
