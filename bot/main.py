@@ -2371,6 +2371,31 @@ class DeltaBot(commands.Bot):
         # Extensions must be registered before copy_global_to, not during sync.
         import runtime_ticket_controls
         runtime_ticket_controls.register_extra_commands(self.tree)
+        @self.tree.command(name="web-news", description="Ownership: publish a Delta website news article")
+        @discord.app_commands.describe(title="Article headline", body="Article text; paste Discord custom emojis directly", publish="Publish immediately (default: yes)")
+        async def web_news(interaction: discord.Interaction, title: str, body: str, publish: bool = True):
+            if interaction.guild_id != GUILD_ID:
+                await interaction.response.send_message("Use this in the Delta main server.", ephemeral=True)
+                return
+            secret = os.getenv("DELTA_FLIGHT_API_SECRET", "")
+            base = os.getenv("DELTA_WEBSITE_URL", "https://roblox-delta-web.vercel.app").rstrip("/")
+            if len(secret) < 32 or not base.startswith("https://"):
+                await interaction.response.send_message("Website integration is not configured. Contact Ownership.", ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True)
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+                    async with session.post(base + "/internal/news/publish", headers={"Authorization": "Bearer " + secret}, json={"actor_id": str(interaction.user.id), "title": title, "body": body, "published": publish}) as response:
+                        result = await response.json()
+                        if response.status != 200:
+                            await interaction.followup.send("News was not saved: " + str(result.get("detail", "Website request failed"))[:300], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+                            return
+                article_id = int(result["id"])
+                link = base + (f"/news#news-article-{article_id}" if result["published"] else "/owner#news-article-editor")
+                await interaction.followup.send(("Article published: " if result["published"] else "Draft saved: ") + link, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+            except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError):
+                await interaction.followup.send("Could not confirm the website response. Check the newsroom before retrying.", ephemeral=True)
+
         await self._sync_application_commands()
 
     async def _sync_application_commands(self) -> None:
