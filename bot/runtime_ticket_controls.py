@@ -20,6 +20,7 @@ except Exception as exc:  # pragma: no cover
 else:
     STAFF_ROLE_ID = 1539005030189891684
     ADMIN_ROLE_ID = 1539005297417519205
+    EXECUTIVE_TICKET_ROLE_IDS = frozenset({1539005018240319581, 1539005018894508044})
     TRANSCRIPT_CHANNEL_ID = 1539005101941850274
     DM_TICKET_OWNER_MARKER = "Delta DM Ticket Owner:"
     DM_TICKET_CATEGORY_MARKER = "Delta Ticket Category:"
@@ -31,7 +32,7 @@ else:
         return any(role.id == role_id for role in member.roles)
 
     def _is_staff_or_admin(member: discord.Member) -> bool:
-        return _has_role(member, STAFF_ROLE_ID) or _has_role(member, ADMIN_ROLE_ID)
+        return any(_has_role(member, role_id) for role_id in {STAFF_ROLE_ID, ADMIN_ROLE_ID, *EXECUTIVE_TICKET_ROLE_IDS})
 
     def _is_admin(member: discord.Member) -> bool:
         return _has_role(member, ADMIN_ROLE_ID)
