@@ -75,6 +75,7 @@ from config import (
 
 # Backward-compatible name used by earlier command permission checks.
 BOT_COMMAND_ROLE_ID     = STAFF_ROLE_ID
+EXECUTIVE_TICKET_ROLE_IDS = frozenset({1539005018240319581, 1539005018894508044})
 # Updated from the authorized server's custom emoji collection in on_ready.
 XMARK_EMOJI                = "❌"
 
@@ -256,7 +257,7 @@ def support_format_embed(format_key: str) -> discord.Embed:
 # ════════════════════════════════════════════════════════════════════════════════
 
 def is_staff(member: discord.Member) -> bool:
-    return any(role.id == BOT_COMMAND_ROLE_ID for role in member.roles)
+    return any(role.id == BOT_COMMAND_ROLE_ID or role.id in EXECUTIVE_TICKET_ROLE_IDS for role in member.roles)
 
 
 def is_admin(member: discord.Member) -> bool:
@@ -267,8 +268,8 @@ def ticket_access_role_ids(category_key: str) -> set[int]:
     """Return the only roles granted access when a ticket channel is created."""
     configured_role_id = TICKET_CONFIG[category_key]["role_id"]
     if category_key == "careers":
-        return {configured_role_id}
-    return {configured_role_id, STAFF_ROLE_ID, ADMIN_ROLE_ID}
+        return {configured_role_id, *EXECUTIVE_TICKET_ROLE_IDS}
+    return {configured_role_id, STAFF_ROLE_ID, ADMIN_ROLE_ID, *EXECUTIVE_TICKET_ROLE_IDS}
 
 
 def can_use_ticket_control(member: discord.Member) -> bool:
@@ -610,8 +611,8 @@ async def create_dm_ticket_channel(
             read_message_history=True,
         ),
     }
-    # Careers is deliberately restricted to its configured role. Leadership
-    # retains access to every other ticket category.
+    # Careers retains its existing restrictions plus CEO and COO access.
+    # Both executive roles can handle every category.
     for role_id in ticket_access_role_ids(category_key):
         role = guild.get_role(role_id)
         if role is None:
@@ -816,7 +817,7 @@ async def open_dm_ticket(
         category_key=category_key,
         prefix=cfg["prefix"],
     )
-    mention_ids = [cfg["role_id"]]
+    mention_ids = [cfg["role_id"], *sorted(EXECUTIVE_TICKET_ROLE_IDS)]
     mentions = [
         role.mention
         for role_id in dict.fromkeys(mention_ids)
@@ -2461,6 +2462,8 @@ class DeltaBot(commands.Bot):
 
         authorized_guild = self.get_guild(GUILD_ID)
         self._validate_startup_configuration(authorized_guild)
+        if authorized_guild is not None:
+            await self._grant_executive_ticket_access(authorized_guild)
         # A push is not necessarily the last deployment of this release.
         # Schedule only the finalized version, and never reschedule on reconnect.
         if release_announcement_ready():
@@ -2479,6 +2482,32 @@ class DeltaBot(commands.Bot):
                     guild.name,
                     guild.id,
                 )
+
+    async def _grant_executive_ticket_access(self, guild: discord.Guild) -> None:
+        """Apply executive access to existing relay channels without changing other overwrites."""
+        category = guild.get_channel(TICKET_CATEGORY_ID)
+        if not isinstance(category, discord.CategoryChannel):
+            return
+        for channel in category.text_channels:
+            if not is_ticket_channel(channel):
+                continue
+            for role_id in EXECUTIVE_TICKET_ROLE_IDS:
+                role = guild.get_role(role_id)
+                if role is None:
+                    log.warning("Executive ticket role %s not found", role_id)
+                    continue
+                overwrite = channel.overwrites_for(role)
+                permissions = ("view_channel", "send_messages", "read_message_history",
+                               "manage_channels", "manage_permissions", "manage_messages")
+                if all(getattr(overwrite, name) is True for name in permissions):
+                    continue
+                for name in permissions:
+                    setattr(overwrite, name, True)
+                try:
+                    await channel.set_permissions(role, overwrite=overwrite,
+                                                  reason="CEO/COO access to all HelpDesk tickets")
+                except (discord.Forbidden, discord.HTTPException) as exc:
+                    log.warning("Could not update executive access for ticket %s: %s", channel.id, exc)
 
     def _validate_startup_configuration(self, guild: discord.Guild | None) -> None:
         """Log every invalid Discord resource ID without stopping the bot."""
@@ -2503,7 +2532,7 @@ class DeltaBot(commands.Bot):
                     label,
                     resource_id,
                 )
-        for label, role_id in (("staff role", STAFF_ROLE_ID), ("admin role", ADMIN_ROLE_ID)):
+        for label, role_id in (("staff role", STAFF_ROLE_ID), ("admin role", ADMIN_ROLE_ID), ("CEO role", 1539005018240319581), ("COO role", 1539005018894508044)):
             if guild.get_role(role_id) is None:
                 invalid = True
                 log.warning(
