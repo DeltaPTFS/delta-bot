@@ -2325,6 +2325,7 @@ log = logging.getLogger("delta-helpdesk")
 
 intents = discord.Intents.default()
 intents.members = True
+intents.reactions = True
 intents.message_content = True
 intents.moderation = True
 intents.invites = True
@@ -2348,6 +2349,204 @@ class DeltaCommandTree(app_commands.CommandTree):
         return interaction.guild_id == GUILD_ID
 
 
+
+# Reaction-role mappings are persisted as bot-authored records in a private
+# Discord channel, rather than on Render's ephemeral filesystem.
+RR_CHANNEL = "delta-reaction-role-config"
+RR_TOPIC = "Delta HelpDesk reaction-role configuration v1"
+RR_OWNERS = {1263248306264608871, 874702650845843466}
+RR_SAFE_PERMISSIONS = {
+    "view_channel", "read_messages", "send_messages", "send_messages_in_threads",
+    "embed_links", "attach_files", "read_message_history", "add_reactions",
+    "use_external_emojis", "external_emojis", "use_external_stickers",
+    "external_stickers", "connect", "speak", "stream", "use_voice_activation",
+    "use_application_commands", "use_soundboard", "use_external_sounds",
+    "send_voice_messages", "send_polls", "change_nickname",
+}
+def rr_key(emoji):
+    return str(emoji.id) if getattr(emoji, "id", None) else str(emoji)
+
+def rr_safe_role(guild, role):
+    me = guild.me
+    return (me is not None and me.guild_permissions.manage_roles
+            and role is not None and not role.is_default() and not role.managed
+            and role < me.top_role
+            and not any(enabled and name not in RR_SAFE_PERMISSIONS
+                        for name, enabled in role.permissions))
+
+async def rr_storage(guild, create=False):
+    channel = discord.utils.find(lambda c: c.name == RR_CHANNEL and c.topic == RR_TOPIC,
+                                 guild.text_channels)
+    if channel is None and create:
+        channel = await guild.create_text_channel(
+            RR_CHANNEL, topic=RR_TOPIC,
+            overwrites={
+                guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                    read_message_history=True, manage_messages=True),
+            }, reason="Persistent reaction-role configuration")
+    return channel
+
+async def rr_records(bot, guild):
+    channel = await rr_storage(guild)
+    records = []
+    if channel is not None:
+        async for msg in channel.history(limit=None):
+            if msg.author.id != bot.user.id or not msg.content.startswith("RR1 "):
+                continue
+            try:
+                record = __import__("json").loads(msg.content[4:])
+                if not all(k in record for k in ("channel", "message", "emoji", "role")):
+                    continue
+                records.append((record, msg))
+            except (ValueError, TypeError):
+                continue
+    return records
+
+async def rr_target(interaction, channel, message):
+    match = re.fullmatch(r"https://(?:www\.|canary\.|ptb\.)?discord(?:app)?\.com/channels/(\d+)/(\d+)/(\d+)/?", message.strip())
+    if match:
+        gid, cid, mid = map(int, match.groups())
+        if gid != interaction.guild_id or cid != channel.id:
+            raise ValueError("The message link must match the selected channel and server.")
+    elif message.strip().isdigit():
+        mid = int(message.strip())
+    else:
+        raise ValueError("Paste a Discord message link or message ID.")
+    if not channel.permissions_for(interaction.user).view_channel:
+        raise ValueError("You cannot access that channel.")
+    return await channel.fetch_message(mid)
+
+def rr_emoji(guild, value):
+    value = value.strip()
+    match = re.fullmatch(r"<a?:([A-Za-z0-9_]+):(\d+)>", value)
+    if match:
+        emoji = discord.utils.get(guild.emojis, id=int(match.group(2)))
+        if emoji is None:
+            raise ValueError("Use a custom emoji from this server.")
+        return emoji
+    if value.startswith(":") and value.endswith(":"):
+        emoji = discord.utils.get(guild.emojis, name=value[1:-1])
+        if emoji is None:
+            raise ValueError("Custom emoji not found.")
+        return emoji
+    if not value or len(value) > 32 or value.isascii():
+        raise ValueError("Enter a Unicode emoji or server custom emoji.")
+    return value
+
+def register_reaction_roles(bot):
+    group = app_commands.Group(name="reaction-role", description="Manage self-assignable reaction roles",
+                               default_permissions=discord.Permissions(manage_roles=True))
+    async def allowed(interaction):
+        if (interaction.guild_id != GUILD_ID or interaction.user.id not in RR_OWNERS
+                or not interaction.user.guild_permissions.manage_roles):
+            await interaction.response.send_message("Only Ownership can configure reaction roles.", ephemeral=True)
+            return False
+        await interaction.response.defer(ephemeral=True)
+        return True
+
+    @group.command(name="add", description="Connect an emoji and role to an existing message")
+    @app_commands.describe(channel="Channel containing the message", message="Message link or ID",
+                           emoji="Unicode emoji, :name:, or custom emoji", role="Role to give")
+    async def add(interaction: discord.Interaction, channel: discord.TextChannel,
+                  message: str, emoji: str, role: discord.Role):
+        if not await allowed(interaction):
+            return
+        guild = interaction.guild
+        try:
+            async with bot._rr_lock:
+                if not rr_safe_role(guild, role) or (interaction.user.id != guild.owner_id and role >= interaction.user.top_role):
+                    raise ValueError("Choose an ordinary member role below both your and the bot's highest roles, with no elevated permissions.")
+                target = await rr_target(interaction, channel, message)
+                reaction = rr_emoji(guild, emoji)
+                key = rr_key(reaction)
+                records = await rr_records(bot, guild)
+                if any(r["message"] == target.id and r["emoji"] == key for r, _ in records):
+                    raise ValueError("That reaction is already mapped. Remove it first.")
+                if any(r["role"] == role.id for r, _ in records):
+                    raise ValueError("This role already has a mapping. Remove the existing mapping first.")
+                storage = await rr_storage(guild, create=True)
+                if target.channel.id == storage.id:
+                    raise ValueError("Cannot configure reactions on the storage channel.")
+                await target.add_reaction(reaction)
+                record = {"channel": channel.id, "message": target.id, "emoji": key, "role": role.id}
+                await storage.send("RR1 " + __import__("json").dumps(record),
+                                   allowed_mentions=discord.AllowedMentions.none())
+            await interaction.followup.send(f"Reaction role configured: {reaction} → {role.mention} on {target.jump_url}.", ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        except (ValueError, discord.HTTPException) as exc:
+            await interaction.followup.send(f"Could not configure reaction role: {exc}", ephemeral=True)
+
+    @group.command(name="remove", description="Disconnect a reaction-role mapping")
+    async def remove(interaction: discord.Interaction, channel: discord.TextChannel,
+                     message: str, emoji: str):
+        if not await allowed(interaction):
+            return
+        try:
+            async with bot._rr_lock:
+                target = await rr_target(interaction, channel, message)
+                reaction = rr_emoji(interaction.guild, emoji)
+                records = await rr_records(bot, interaction.guild)
+                found = [(r, m) for r, m in records if r["message"] == target.id and r["emoji"] == rr_key(reaction)]
+                if not found:
+                    raise ValueError("No matching reaction role.")
+                for _, record_message in found:
+                    await record_message.delete()
+                try:
+                    await target.remove_reaction(reaction, bot.user)
+                except discord.HTTPException:
+                    pass
+            await interaction.followup.send("Mapping removed. Previously assigned roles were not changed.", ephemeral=True)
+        except (ValueError, discord.HTTPException) as exc:
+            await interaction.followup.send(f"Could not remove mapping: {exc}", ephemeral=True)
+
+    @group.command(name="list", description="List configured reaction-role mappings")
+    async def list_roles(interaction: discord.Interaction):
+        if not await allowed(interaction):
+            return
+        try:
+            async with bot._rr_lock:
+                records = await rr_records(bot, interaction.guild)
+            if not records:
+                await interaction.followup.send("No reaction roles configured.", ephemeral=True)
+                return
+            for offset in range(0, len(records), 10):
+                lines = []
+                for r, _ in records[offset:offset+10]:
+                    e = discord.utils.get(interaction.guild.emojis, id=int(r["emoji"])) if r["emoji"].isdigit() else r["emoji"]
+                    lines.append(f"{e or r['emoji']} → <@&{r['role']}> | https://discord.com/channels/{interaction.guild_id}/{r['channel']}/{r['message']}")
+                await interaction.followup.send("\n".join(lines), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as exc:
+            await interaction.followup.send(f"Could not read mappings: {exc}", ephemeral=True)
+    bot.tree.add_command(group)
+
+async def rr_handle(bot, payload, adding):
+    if payload.guild_id != GUILD_ID or not bot.user or payload.user_id == bot.user.id:
+        return
+    guild = bot.get_guild(payload.guild_id)
+    if guild is None:
+        return
+    try:
+        async with bot._rr_lock:
+            records = await rr_records(bot, guild)
+            record = next((r for r, _ in records if r["channel"] == payload.channel_id
+                           and r["message"] == payload.message_id and r["emoji"] == rr_key(payload.emoji)), None)
+            if record is None:
+                return
+            role = guild.get_role(record["role"])
+            if not rr_safe_role(guild, role):
+                log.warning("Reaction role %s is no longer safe or assignable", record["role"])
+                return
+            member = payload.member or guild.get_member(payload.user_id) or await guild.fetch_member(payload.user_id)
+            if member.bot:
+                return
+            if adding:
+                await member.add_roles(role, reason="Reaction role selected")
+            else:
+                await member.remove_roles(role, reason="Reaction role deselected")
+    except discord.HTTPException as exc:
+        log.warning("Reaction-role event failed: %s", exc)
+
+
 class DeltaBot(commands.Bot):
     def __init__(self) -> None:
         super().__init__(
@@ -2356,6 +2555,7 @@ class DeltaBot(commands.Bot):
             help_command=None,
             tree_cls=DeltaCommandTree,
         )
+        self._rr_lock = asyncio.Lock()
         self._automod_deletions: set[int] = set()
         self._dm_prompted_users: set[int] = set()
         # Runtime ticket sanctions. Values are (kind, UNIX expiry); None expiry is permanent.
@@ -2369,6 +2569,7 @@ class DeltaBot(commands.Bot):
         self.add_view(TicketActionView())
         self.add_view(ServerAssistancePanelView(self))
         register_commands(self.tree)
+        register_reaction_roles(self)
         # Extensions must be registered before copy_global_to, not during sync.
         import runtime_ticket_controls
         runtime_ticket_controls.register_extra_commands(self.tree)
@@ -2435,6 +2636,12 @@ class DeltaBot(commands.Bot):
                 ", ".join(command.name for command in synced),
             )
             return
+
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
+        await rr_handle(self, payload, True)
+
+    async def on_raw_reaction_remove(self, payload: discord.RawReactionActionEvent) -> None:
+        await rr_handle(self, payload, False)
 
     async def on_ready(self) -> None:
         global XMARK_EMOJI
