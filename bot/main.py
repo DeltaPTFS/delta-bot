@@ -3289,12 +3289,19 @@ def run_bot_forever(token: str) -> None:
             # A revoked or malformed token requires an operator to update Render.
             raise
         except (aiohttp.ClientError, discord.HTTPException, OSError) as exc:
-            log.error(
-                "Discord connection stopped (%s). Restarting in %d seconds.",
-                exc,
-                DISCORD_RECONNECT_DELAY,
-            )
-            time.sleep(DISCORD_RECONNECT_DELAY)
+            delay = DISCORD_RECONNECT_DELAY
+            if isinstance(exc, discord.HTTPException) and exc.status == 429:
+                # Cloudflare/Discord may throttle startup requests without a JSON
+                # retry_after body. Respect Retry-After and use a long cooldown.
+                delay = 900
+                try:
+                    delay = max(delay, float(exc.response.headers.get("Retry-After", "0")))
+                except (AttributeError, TypeError, ValueError):
+                    pass
+                log.warning("Discord rate limited the connection (HTTP 429). Cooling down for %.0f seconds.", delay)
+            else:
+                log.error("Discord connection stopped (%s). Restarting in %d seconds.", type(exc).__name__, delay)
+            time.sleep(delay)
         else:
             log.info("Discord client shut down normally.")
             return
