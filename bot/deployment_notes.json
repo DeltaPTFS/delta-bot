@@ -1,14 +1,18 @@
 {
-  "title": "Two-Founder Raid Approval",
-  "summary": "Both Cookie and GRAH must independently approve a raid ban.",
+  "title": "Zero-Tolerance Webhook Protection",
+  "summary": "Unauthorized webhook creation is an immediate ban and message purge exception to the dual-approval policy.",
   "added": [
-    "Synchronized ban-review approval buttons display 0/2, 1/2 and 2/2 in both founder DMs."
+    "Audit-confirmed webhook creator auto-ban with seven-day creator message purge; prohibited webhook and its messages removed; both founders notified."
   ],
   "changed": [
-    "Permanent raid bans and seven-day message purges require both verified founders. Either founder can decline; duplicate votes do not count."
+    "Normal raid bans still require two approvals. Discord interaction replies are not treated as user-created webhooks."
   ],
   "removed": [],
   "history": [
+    {
+      "version": "3.0.8",
+      "summary": "Both Cookie and GRAH must independently approve a raid ban."
+    },
     {
       "version": "3.0.7",
       "summary": "Emergency raid protection for Delta Main; founder-reviewed bans."
@@ -38,6 +42,6 @@
       "summary": "Ticket command sync and deployment notification reliability."
     }
   ],
-  "release_version": "3.0.8",
+  "release_version": "3.0.9",
   "announce_on_final_deployment": true
 }

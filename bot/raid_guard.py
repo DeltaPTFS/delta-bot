@@ -119,6 +119,9 @@ class RaidGuard:
         self.bot, self.guild_id = bot, guild_id
         self.activity = {}
         self.audit_activity = {}
+        self.webhook_seen = {}
+        self.started_at = discord.utils.utcnow()
+        self.webhook_scan_at = 0
         self.joins = deque()
         self.pending = {}
         self.alerted = {}
@@ -240,8 +243,83 @@ class RaidGuard:
         elif now < self.raid_until or (discord.utils.utcnow() - member.created_at) < timedelta(days=1):
             await self.contain(member.guild, member, "New account or active join raid")
 
+    async def webhook_alert(self, guild, text):
+        await self.report("Raid Guard — unauthorized webhook", text)
+        for uid in self.reviewers(guild):
+            try:
+                user = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
+                await user.send(text, allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException as exc:
+                log.warning("Webhook security notice to %s failed: %s", uid, exc)
+
+    async def on_webhooks_update(self, channel):
+        """Fallback to authoritative audit entries if the live audit event is missed."""
+        guild = channel.guild
+        if guild.id != self.guild_id:
+            return
+        now = time.monotonic()
+        if now - self.webhook_scan_at < 2:
+            return
+        self.webhook_scan_at = now
+        try:
+            async for entry in guild.audit_logs(limit=25, action=discord.AuditLogAction.webhook_create, after=max(self.started_at, discord.utils.utcnow() - timedelta(seconds=120))):
+                if (discord.utils.utcnow() - entry.created_at).total_seconds() <= 120:
+                    await self.on_webhook_create(entry)
+        except discord.HTTPException as exc:
+            log.warning("Webhook audit fallback failed: %s", exc)
+
+    async def on_webhook_create(self, entry):
+        """Zero tolerance: delete webhook, ban only its audit-confirmed creator."""
+        guild = entry.guild
+        if guild.id != self.guild_id or entry.action != discord.AuditLogAction.webhook_create:
+            return
+        now = time.monotonic()
+        self.webhook_seen = {k: v for k, v in self.webhook_seen.items() if now - v < 600}
+        if entry.id in self.webhook_seen:
+            return
+        self.webhook_seen[entry.id] = now
+        target_id = getattr(entry.target, "id", None)
+        actor_id = getattr(entry.user, "id", None) or getattr(entry, "user_id", None)
+        removed = False
+        channel = None
+        if target_id:
+            try:
+                hook = next((h for h in await guild.webhooks() if h.id == target_id), None)
+                if hook is not None:
+                    channel = hook.channel
+                    await hook.delete(reason="Delta Raid Guard: webhooks are prohibited")
+                removed = True  # Already deleted or successfully removed.
+            except discord.HTTPException as exc:
+                log.warning("Webhook %s removal failed: %s", target_id, exc)
+        banned = False
+        if actor_id and actor_id not in {guild.owner_id, getattr(self.bot.user, "id", None)}:
+            try:
+                await guild.ban(discord.Object(id=actor_id), delete_message_seconds=604800,
+                                reason="Delta Raid Guard: unauthorized webhook creation (audit confirmed)")
+                banned = True
+            except discord.HTTPException as exc:
+                log.warning("Webhook creator %s ban failed: %s", actor_id, exc)
+        # Webhook-authored messages aren't removed by banning the creator.
+        # Delete recent matching messages in the source channel as well.
+        if channel is not None and hasattr(channel, "history"):
+            try:
+                async for message in channel.history(limit=100):
+                    if message.webhook_id == target_id:
+                        try:
+                            await message.delete()
+                        except discord.NotFound:
+                            pass
+                        except discord.HTTPException as exc:
+                            log.warning("Webhook message cleanup failed: %s", exc)
+            except discord.HTTPException as exc:
+                log.warning("Webhook history unavailable: %s", exc)
+        await self.webhook_alert(guild, f"**Delta Main — Webhook violation**\nCreator: {actor_id or 'unknown'} | Webhook: {target_id or 'unknown'}\nWebhook removed: {removed} | Creator banned: {banned}\n{'Seven-day creator message purge requested.' if banned else 'Manual security review required; ban not completed.'}")
+
     async def on_audit(self, entry):
         """Flag bursts of destructive admin changes; never undo legitimate changes blindly."""
+        if entry.action == discord.AuditLogAction.webhook_create:
+            await self.on_webhook_create(entry)
+            return
         actor = entry.user
         if actor is None or actor.id == getattr(self.bot.user, "id", None) or actor.id in self.reviewers(entry.guild):
             return
@@ -265,6 +343,19 @@ class RaidGuard:
         guild = message.guild
         if guild is None or guild.id != self.guild_id or message.author.id == getattr(self.bot.user, "id", None):
             return False
+        # Native interaction responses are application-generated, not user-created webhooks.
+        if message.webhook_id and not (getattr(message, "interaction_metadata", None) or getattr(message, "interaction", None)):
+            self.bot._automod_deletions.add(message.id)
+            if len(self.bot._automod_deletions) > 10000:
+                self.bot._automod_deletions.pop()
+            try:
+                await message.delete()
+            except discord.NotFound:
+                pass
+            except discord.HTTPException as exc:
+                self.bot._automod_deletions.discard(message.id)
+                log.warning("Prohibited webhook message deletion failed: %s", exc)
+            return True
         now = time.monotonic()
         if now - self.last_prune > WINDOW:
             self.last_prune = now

@@ -2330,6 +2330,7 @@ intents.reactions = True
 intents.message_content = True
 intents.moderation = True
 intents.invites = True
+intents.webhooks = True
 intents.voice_states = True
 intents.auto_moderation_configuration = True
 intents.auto_moderation_execution = True
@@ -2921,6 +2922,9 @@ class DeltaBot(commands.Bot):
             color=DELTA_RED,
         )
         return True
+
+    async def on_webhooks_update(self, channel) -> None:
+        await self.raid_guard.on_webhooks_update(channel)
 
     async def on_audit_log_entry_create(self, entry: discord.AuditLogEntry) -> None:
         """Discord audit events supply authoritative moderator attribution."""
