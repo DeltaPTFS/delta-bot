@@ -8,6 +8,7 @@ import time
 import unicodedata
 from collections import Counter, deque
 from datetime import timedelta
+from pathlib import Path
 
 import discord
 
@@ -71,12 +72,17 @@ def safe_alert_text(value, limit=500):
     value = " ".join(str(value or "").split())[:limit].replace("@", "@/").replace("<", "‹").replace(">", "›")
     return discord.utils.escape_markdown(value)[:limit]
 
-def security_format(user_id, username, reason, evidence=None, *, voting=True, status=None):
+def divider_file():
+    return discord.File(Path(__file__).with_name('crew-divider.png'), filename='crew-divider.png')
+
+
+def security_format(user_id, username, reason, evidence=None, *, voting=True, status=None, guild=None):
     identity = f"<@{user_id}>, {safe_alert_text(username, 100)} ({user_id})" if user_id else "Unknown (audit attribution unavailable)"
+    server = f"\n> **Server -** {safe_alert_text(getattr(guild, 'name', guild.id), 100)} ({guild.id})" if guild else ""
     action = safe_alert_text(reason, 380)
     if evidence:
         action += f'\n> **Message:** "{safe_alert_text(evidence, 500)}"'
-    return ("## <:Warning:1558321539491823627> SECURITY ALERT\n-# <:Blank:1539450419158323220> <:DownwardShift:1539450554684801044> 1021 N Outer Loop Rd, East Point, GA, 30344.\n\n> <:Tracking:1558321564137558156> **A new security alert needs your attention!** Review **all details below!**\n\n> <:Checklist:1558321861278965860> **Details**\n\n" + "> <:Nametag:1558320897696473209> **User -** " + identity + "\n" + "> <:PersonalScreen:1539450039330414703> **Action Done -** " + action
+    return ("## <:Warning:1558321539491823627> SECURITY ALERT\n-# <:Blank:1539450419158323220> <:DownwardShift:1539450554684801044> 1021 N Outer Loop Rd, East Point, GA, 30344.\n\n> <:Tracking:1558321564137558156> **A new security alert needs your attention!** Review **all details below!**\n\n> <:Checklist:1558321861278965860> **Details**\n\n" + "> <:Nametag:1558320897696473209> **User -** " + identity + server + "\n" + "> <:PersonalScreen:1539450039330414703> **Action Done -** " + action
             + ("\n\n## <:AgentAssist:1558321831868366919> Would you like to ban them?\n\n> <:CheckMark:1558321790827372544> **Yes.**\n> <:XMark:1558321808589987890> **No.**" if voting else "") + ("\n\n" + status if status else "") + "\n\n-# <:WingPinLogo:1539450205471252524> **Keep Climbing, Delta Air Lines.**")
 
 
@@ -105,7 +111,7 @@ class RaidReview(discord.ui.View):
         self.status = status
         for message in list(self.messages):
             try:
-                await message.edit(content=security_format(self.suspect.id, str(self.suspect), self.reason, self.evidence, voting=not self.resolved, status=status), view=self, allowed_mentions=discord.AllowedMentions.none())
+                await message.edit(content=security_format(self.suspect.id, str(self.suspect), self.reason, self.evidence, voting=not self.resolved, status=status, guild=self.guild), view=self, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException as exc:
                 log.warning("Could not update raid review DM %s: %s", message.id, exc)
 
@@ -271,11 +277,11 @@ class RaidGuard:
         reviewers = self.reviewers(guild)
         view = RaidReview(self, guild, suspect, reason, reviewers, case_key=key, evidence=evidence)
         self.pending[key] = view
-        content = security_format(suspect.id, str(suspect), reason, evidence, status="Awaiting Cookie and GRAH (0/2).")
+        content = security_format(suspect.id, str(suspect), reason, evidence, status="Awaiting Cookie and GRAH (0/2).", guild=guild)
         for uid in reviewers:
             try:
                 user = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
-                message = await user.send(content, view=view, allowed_mentions=discord.AllowedMentions.none())
+                message = await user.send(content, view=view, file=divider_file(), allowed_mentions=discord.AllowedMentions.none())
                 async with view.lock:
                     view.messages.append(message)
                     if view.status is not None:
@@ -343,7 +349,7 @@ class RaidGuard:
             return
         if member.id == guild.owner_id or member.id in self.reviewers(guild):
             await self.security_notice(guild, (member.id, "protected-raid"), "Raid Guard — privileged raid activity",
-                                       f"User: {member} ({member.id}) | {reason}\nProtected account; immediate manual intervention required.")
+                                       reason, actor=member, evidence=evidence, status="Protected leadership account — Raid Guard did not issue a timeout or ban. Review manually.")
             return
         prior = self.containment.get(member.id)
         if prior and time.monotonic()-prior[0] < 10 and "pending" in prior[1]:
@@ -351,7 +357,7 @@ class RaidGuard:
         status = await self.apply_timeout(guild, member, reason)
         await self.review(guild, member, f"{reason}\nContainment: {status}", evidence=evidence)
 
-    async def security_notice(self, guild, key, title, description):
+    async def security_notice(self, guild, key, title, description, *, actor=None, evidence=None, status=None):
         now = time.monotonic()
         self.security_alerts = {k: v for k, v in self.security_alerts.items() if now - v < 300}
         if key in self.security_alerts:
@@ -361,7 +367,7 @@ class RaidGuard:
         for uid in self.reviewers(guild):
             try:
                 user = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
-                await user.send(f"**{title}**\n{description}", allowed_mentions=discord.AllowedMentions.none())
+                await user.send(security_format(getattr(actor, "id", None), str(actor or ""), title + ": " + description, evidence, voting=False, status=status, guild=guild), file=divider_file(), allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException as exc:
                 log.warning("Security notice DM failed: %s", exc)
 
@@ -411,7 +417,7 @@ class RaidGuard:
         for uid in self.reviewers(guild):
             try:
                 user = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
-                await user.send(text, allowed_mentions=discord.AllowedMentions.none())
+                await user.send(text, file=divider_file(), allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException as exc:
                 log.warning("Webhook security notice to %s failed: %s", uid, exc)
 
@@ -477,7 +483,7 @@ class RaidGuard:
                 log.warning("Webhook history unavailable: %s", exc)
         details = f"Unauthorized webhook creation (audit {entry.id}, webhook {target_id or 'unknown'}, removed: {removed})"
         status = await ban_task
-        await self.webhook_alert(guild, security_format(actor_id, str(entry.user or actor_id), details, voting=False, status=status))
+        await self.webhook_alert(guild, security_format(actor_id, str(entry.user or actor_id), details, voting=False, status=status, guild=guild))
 
     async def on_audit(self, entry):
         """Flag privilege escalation and destructive bursts; no blind role undo or blanket lockdown."""
@@ -492,16 +498,16 @@ class RaidGuard:
         risky = privilege_changes(entry)
         if risky and (actor.id not in self.reviewers(entry.guild) or 'administrator' in risky):
             await self.security_notice(entry.guild, (actor.id, "privilege"), "Raid Guard — privilege escalation",
-                                       f"Actor: {actor} ({actor.id}) | Target: {target}\nNew permissions: {', '.join(risky)}\nReview the audit log; no role changes were reverted.")
+                                       f"Actor: {actor} ({actor.id}) | Target: {target}\nNew permissions: {', '.join(risky)}\nReview the audit log; no role changes were reverted.", actor=actor)
         if kind in {"bot_add", "automod_rule_delete", "auto_moderation_rule_delete"} or (kind in {"automod_rule_update", "auto_moderation_rule_update"} and actor.id not in self.reviewers(entry.guild)):
             await self.security_notice(entry.guild, (actor.id, kind), "Raid Guard — security configuration change",
-                                       f"Actor: {actor} ({actor.id}) | Action: {kind} | Target: {target}")
+                                       f"Actor: {actor} ({actor.id}) | Action: {kind} | Target: {target}", actor=actor)
         if kind == "guild_update":
             lowered = [name for name in ("verification_level", "explicit_content_filter", "mfa_level")
                        if getattr(getattr(entry.after, name, None), "value", 99) < getattr(getattr(entry.before, name, None), "value", 0)]
             if lowered:
                 await self.security_notice(entry.guild, (actor.id, "weakened-security"), "Raid Guard — security level lowered",
-                                           f"Actor: {actor} ({actor.id}) | Settings: {chr(44).join(lowered)}")
+                                           f"Actor: {actor} ({actor.id}) | Settings: {chr(44).join(lowered)}", actor=actor)
         if kind not in {"channel_delete", "role_delete", "ban", "kick", "member_prune", "bot_add", "automod_rule_delete", "auto_moderation_rule_delete"}:
             return
         now = time.monotonic()
@@ -514,7 +520,7 @@ class RaidGuard:
         destructive = sum(a[1] in {"channel_delete", "role_delete", "automod_rule_delete", "auto_moderation_rule_delete"} for a in actions)
         if len(actions) == 4 or destructive == 2 and kind in {"channel_delete", "role_delete", "automod_rule_delete", "auto_moderation_rule_delete"}:
             await self.security_notice(entry.guild, (actor.id, "destructive"), "Raid Guard — destructive activity surge",
-                                       f"Actor: {actor} ({actor.id}) | {len(actions)} destructive/moderation events in 60 seconds. No automatic role removal.")
+                                       f"Actor: {actor} ({actor.id}) | {len(actions)} destructive/moderation events in 60 seconds. No automatic role removal.", actor=actor)
             if actor.id in self.reviewers(entry.guild) or actor.id == entry.guild.owner_id:
                 return
             try:

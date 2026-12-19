@@ -1,20 +1,21 @@
 {
-  "title": "Branded Security Alerts and Automatic Webhook Bans",
-  "summary": "Delta-formatted founder alerts, sanitized message evidence, and automatic audit-confirmed webhook creator bans.",
+  "title": "Security Alert and Release Message Formatting",
+  "summary": "Branded security notices for protected accounts, safe message excerpts, server identification, and the Delta Crew white divider.",
   "added": [
-    "Native AutoMod mention rule blocks before delivery and imposes a 24-hour timeout when Discord allows.",
-    "Concurrent timeout and message deletion with short containment bridge and rotating mention detection.",
-    "Founder DMs and approval logs report the timeout outcome; webhook creators receive temporary containment when permitted.",
-    "Branded security alerts with user ID, action, safe message excerpts, vote status, and final results.",
-    "Audit-confirmed webhook creator is banned immediately, with seven-day message purge requested. Both founders are notified.",
-    "Per-channel spam deletion batches reduce individual REST requests during raids."
+    "All security alert DMs now use the Delta security format and white divider, including privileged-account alerts.",
+    "Protected-account notices identify the server and quote suspicious messages without notifying mentioned users.",
+    "The same white divider is attached to finalized release announcements and founder confirmations."
   ],
   "changed": [
-    "Ordinary raid bans still require both founders; confirmed raid timeout is 24 hours.",
-    "Webhook creation is an automatic-ban exception; no ban from unattributed audit events."
+    "Fixed the stale finalized-release marker so update confirmations resume.",
+    "Preserved automatic webhook bans, 24-hour timeouts, native mention blocking, batched spam removal, and two-founder approval for ordinary bans."
   ],
   "removed": [],
   "history": [
+    {
+      "version": "3.0.14",
+      "summary": "Branded security alerts and automatic audit-confirmed webhook bans."
+    },
     {
       "version": "3.0.13",
       "summary": "Batched spam removal and immediate 24-hour containment."
@@ -68,6 +69,6 @@
       "summary": "Ticket command sync and deployment notification reliability."
     }
   ],
-  "release_version": "3.0.12",
+  "release_version": "3.0.15",
   "announce_on_final_deployment": true
 }

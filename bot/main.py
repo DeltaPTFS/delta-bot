@@ -28,7 +28,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
-from raid_guard import RaidGuard
+from raid_guard import RaidGuard, divider_file
 
 load_dotenv()
 
@@ -2769,7 +2769,8 @@ class DeltaBot(commands.Bot):
             await founder.send(
                 f"**Delta HelpDesk — Update {BOT_VERSION}**\n"
                 f"Deployment: `{deployed_source()}`\n"
-                "Final release is live. One update was posted to #server-logs."
+                "Final release is live. One update was posted to #server-logs.",
+                file=divider_file(), allowed_mentions=discord.AllowedMentions.none()
             )
         except (discord.Forbidden, discord.HTTPException, aiohttp.ClientError, OSError) as exc:
             log.warning("Could not DM the finalized release to founder: %s", exc)
@@ -2835,7 +2836,7 @@ class DeltaBot(commands.Bot):
                     "<:WingPinLogo:1540927847709802607> **Keep Climbing, Delta Air Lines.**"
                 )
                 update_text = update_text[: 1990 - len(marker)].rstrip() + "\n…" + marker
-            announcement = await channel.send(update_text)
+            announcement = await channel.send(update_text, file=divider_file(), allowed_mentions=discord.AllowedMentions.none())
             if announcement is None:
                 log.error("Final release announcement was suppressed by a log filter.")
                 return False
