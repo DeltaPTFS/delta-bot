@@ -1,20 +1,27 @@
 {
-  "title": "Faster Raid Containment and Batch Cleanup",
-  "summary": "24-hour automatic raid timeouts, native pre-delivery mention blocking, and batched spam removal.",
+  "title": "Branded Security Alerts and Automatic Webhook Bans",
+  "summary": "Delta-formatted founder alerts, sanitized message evidence, and automatic audit-confirmed webhook creator bans.",
   "added": [
     "Native AutoMod mention rule blocks before delivery and imposes a 24-hour timeout when Discord allows.",
     "Concurrent timeout and message deletion with short containment bridge and rotating mention detection.",
     "Founder DMs and approval logs report the timeout outcome; webhook creators receive temporary containment when permitted.",
+    "Branded security alerts with user ID, action, safe message excerpts, vote status, and final results.",
+    "Audit-confirmed webhook creator is banned immediately, with seven-day message purge requested. Both founders are notified.",
     "Per-channel spam deletion batches reduce individual REST requests during raids."
   ],
   "changed": [
-    "Confirmed raid timeouts increased from one hour to 24 hours; permanent bans still require both founders."
+    "Ordinary raid bans still require both founders; confirmed raid timeout is 24 hours.",
+    "Webhook creation is an automatic-ban exception; no ban from unattributed audit events."
   ],
   "removed": [],
   "history": [
     {
+      "version": "3.0.13",
+      "summary": "Batched spam removal and immediate 24-hour containment."
+    },
+    {
       "version": "3.0.12",
-      "summary": "Immediate 24-hour containment and native mention-spam timeout."
+      "summary": "Native mention timeout and rotating ping protection."
     },
     {
       "version": "3.0.11",

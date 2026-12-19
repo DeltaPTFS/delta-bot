@@ -1,4 +1,4 @@
-"""Strict Delta Main raid protection; never permanently ban without human approval."""
+"""Delta raid protection: audit-confirmed webhooks are automatic bans; other bans require both founders."""
 from __future__ import annotations
 
 import asyncio
@@ -66,12 +66,27 @@ def privilege_changes(entry):
     return []
 
 
+
+def safe_alert_text(value, limit=500):
+    value = " ".join(str(value or "").split())[:limit].replace("@", "@/").replace("<", "‹").replace(">", "›")
+    return discord.utils.escape_markdown(value)[:limit]
+
+def security_format(user_id, username, reason, evidence=None, *, voting=True, status=None):
+    identity = f"<@{user_id}>, {safe_alert_text(username, 100)} ({user_id})" if user_id else "Unknown (audit attribution unavailable)"
+    action = safe_alert_text(reason, 380)
+    if evidence:
+        action += f'\n> **Message:** "{safe_alert_text(evidence, 500)}"'
+    return ("## <:Warning:1558321539491823627> SECURITY ALERT\n-# <:Blank:1539450419158323220> <:DownwardShift:1539450554684801044> 1021 N Outer Loop Rd, East Point, GA, 30344.\n\n> <:Tracking:1558321564137558156> **A new security alert needs your attention!** Review **all details below!**\n\n> <:Checklist:1558321861278965860> **Details**\n\n" + "> <:Nametag:1558320897696473209> **User -** " + identity + "\n" + "> <:PersonalScreen:1539450039330414703> **Action Done -** " + action
+            + ("\n\n## <:AgentAssist:1558321831868366919> Would you like to ban them?\n\n> <:CheckMark:1558321790827372544> **Yes.**\n> <:XMark:1558321808589987890> **No.**" if voting else "") + ("\n\n" + status if status else "") + "\n\n-# <:WingPinLogo:1539450205471252524> **Keep Climbing, Delta Air Lines.**")
+
+
 class RaidReview(discord.ui.View):
     """One shared decision, with a distinct affirmative vote from each founder."""
-    def __init__(self, guard, guild, suspect, reason, reviewers, case_key=None):
+    def __init__(self, guard, guild, suspect, reason, reviewers, case_key=None, evidence=None):
         super().__init__(timeout=86400)
         self.guard, self.guild, self.suspect = guard, guild, suspect
         self.reason, self.reviewers = reason, frozenset(reviewers)
+        self.evidence = evidence
         self.messages = []
         self.approvals = set()
         self.approval_names = {}
@@ -90,7 +105,7 @@ class RaidReview(discord.ui.View):
         self.status = status
         for message in list(self.messages):
             try:
-                await message.edit(content=status, view=self)
+                await message.edit(content=security_format(self.suspect.id, str(self.suspect), self.reason, self.evidence, voting=not self.resolved, status=status), view=self, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException as exc:
                 log.warning("Could not update raid review DM %s: %s", message.id, exc)
 
@@ -128,7 +143,7 @@ class RaidReview(discord.ui.View):
                     await interaction.followup.send("Ban failed. Check Ban Members permission and role hierarchy, then retry.")
                     return
             self.resolved = True
-            result = "Approved (2/2). Banned; Discord requested deletion of the past 7 days of messages." if ban else "Ban declined by a founder; existing protective timeout remains."
+            result = "<:CheckMark:1558321790827372544> **User officially banned.** Approved (2/2); seven-day message purge requested." if ban else "<:XMark:1558321808589987890> **Request ignored.** Ban declined; protective timeout remains."
             if not ban:
                 self.decline.label = "Declined"
             for child in self.children:
@@ -141,7 +156,7 @@ class RaidReview(discord.ui.View):
                 self.guard.pending.pop(self.case_key, None)
             self.stop()
 
-    @discord.ui.button(label="Approve (0/2)", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="Yes — Approve (0/2)", style=discord.ButtonStyle.success)
     async def approve(self, interaction, button):
         await self.decide(interaction, True)
 
@@ -245,7 +260,7 @@ class RaidGuard:
                     log.warning("Native raid rule %s unavailable: %s", name, exc)
             log.info("Raid Guard native rules active: %s/3 (runtime checks also enabled)", len(self.native_ids))
 
-    async def review(self, guild, suspect, reason, *, case_key=None):
+    async def review(self, guild, suspect, reason, *, case_key=None, evidence=None):
         key = suspect.id if case_key is None else case_key
         if key in self.pending or (case_key is None and suspect.id in self.reviewers(guild)):
             return
@@ -254,14 +269,13 @@ class RaidGuard:
                 return
             self.alerted[suspect.id] = time.monotonic()
         reviewers = self.reviewers(guild)
-        view = RaidReview(self, guild, suspect, reason, reviewers, case_key=key)
+        view = RaidReview(self, guild, suspect, reason, reviewers, case_key=key, evidence=evidence)
         self.pending[key] = view
-        embed = discord.Embed(title="Delta Main | Webhook violation" if case_key is not None else "Delta Raid Guard | Ban approval", color=0xC8102E,
-                              description=f"Username: {discord.utils.escape_markdown(str(suspect))}\nUser ID: {suspect.id}\nReason: {reason}\nBoth Cookie and GRAH must approve before the bot bans and purges recent messages.")
+        content = security_format(suspect.id, str(suspect), reason, evidence, status="Awaiting Cookie and GRAH (0/2).")
         for uid in reviewers:
             try:
                 user = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
-                message = await user.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+                message = await user.send(content, view=view, allowed_mentions=discord.AllowedMentions.none())
                 async with view.lock:
                     view.messages.append(message)
                     if view.status is not None:
@@ -323,7 +337,7 @@ class RaidGuard:
         self.containment[member.id] = (now, status)
         return status
 
-    async def contain(self, guild, member, reason):
+    async def contain(self, guild, member, reason, evidence=None):
         # Reserve review only after the first timeout attempt completes, not while a concurrent callback is pending.
         if not isinstance(member, discord.Member):
             return
@@ -335,7 +349,7 @@ class RaidGuard:
         if prior and time.monotonic()-prior[0] < 10 and "pending" in prior[1]:
             return
         status = await self.apply_timeout(guild, member, reason)
-        await self.review(guild, member, f"{reason}\nContainment: {status}")
+        await self.review(guild, member, f"{reason}\nContainment: {status}", evidence=evidence)
 
     async def security_notice(self, guild, key, title, description):
         now = time.monotonic()
@@ -376,7 +390,7 @@ class RaidGuard:
             member = guild.get_member(execution.user_id) or await guild.fetch_member(execution.user_id)
         except discord.HTTPException:
             return
-        await self.contain(guild, member, "Discord AutoMod blocked high-confidence or repeated raid-pattern messages")
+        await self.contain(guild, member, "Discord AutoMod blocked high-confidence or repeated raid-pattern messages", evidence=content)
 
     async def on_join(self, member):
         if member.guild.id != self.guild_id or member.bot:
@@ -418,7 +432,7 @@ class RaidGuard:
             log.warning("Webhook audit fallback failed: %s", exc)
 
     async def on_webhook_create(self, entry):
-        """Contain the prohibited webhook; request both founders’ approval before any ban."""
+        """Ban the audit-confirmed creator, purge recent messages and remove the webhook."""
         guild = entry.guild
         if guild.id != self.guild_id or entry.action != discord.AuditLogAction.webhook_create:
             return
@@ -429,6 +443,19 @@ class RaidGuard:
         self.webhook_seen[entry.id] = now
         target_id = getattr(entry.target, "id", None)
         actor_id = getattr(entry.user, "id", None) or getattr(entry, "user_id", None)
+        async def ban_creator():
+            if not actor_id:
+                return "Automatic ban not issued: creator could not be verified."
+            if actor_id in {guild.owner_id, getattr(self.bot.user, "id", None)}:
+                return "Automatic ban unavailable: Discord owner or bot account; immediate manual intervention required."
+            try:
+                await guild.ban(discord.Object(id=actor_id), delete_message_seconds=604800,
+                                reason="Delta Raid Guard: audit-confirmed prohibited webhook creation")
+                return "<:CheckMark:1558321790827372544> **User officially banned.** Automatic ban; seven-day message purge requested."
+            except discord.HTTPException as exc:
+                log.warning("Automatic webhook ban failed for %s: %s", actor_id, exc)
+                return "Automatic ban failed; check Ban Members and role hierarchy. Immediate manual intervention required."
+        ban_task = asyncio.create_task(ban_creator())
         removed = False
         channel = None
         if target_id:
@@ -444,34 +471,13 @@ class RaidGuard:
         # Delete recent matching messages in the source channel as well.
         if channel is not None and hasattr(channel, "history"):
             try:
-                async for message in channel.history(limit=100):
-                    if message.webhook_id == target_id:
-                        try:
-                            await message.delete()
-                        except discord.NotFound:
-                            pass
-                        except discord.HTTPException as exc:
-                            log.warning("Webhook message cleanup failed: %s", exc)
+                messages = [message async for message in channel.history(limit=100) if message.webhook_id == target_id]
+                await asyncio.gather(*(self.queue_delete(message) for message in messages))
             except discord.HTTPException as exc:
                 log.warning("Webhook history unavailable: %s", exc)
         details = f"Unauthorized webhook creation (audit {entry.id}, webhook {target_id or 'unknown'}, removed: {removed})"
-        if actor_id:
-            suspect = entry.user
-            if suspect is None:
-                try:
-                    suspect = self.bot.get_user(actor_id) or await self.bot.fetch_user(actor_id)
-                except discord.HTTPException:
-                    suspect = discord.Object(id=actor_id)
-            member = guild.get_member(actor_id)
-            if member is None:
-                try:
-                    member = await guild.fetch_member(actor_id)
-                except discord.HTTPException:
-                    pass
-            status = await self.apply_timeout(guild, member, "Audit-confirmed unauthorized webhook creation")
-            await self.review(guild, suspect, f"{details}\nContainment: {status}", case_key=f"webhook:{entry.id}")
-        else:
-            await self.webhook_alert(guild, f"**Delta Main — Webhook violation**\nCreator not attributable; {details}. No automatic ban was issued.")
+        status = await ban_task
+        await self.webhook_alert(guild, security_format(actor_id, str(entry.user or actor_id), details, voting=False, status=status))
 
     async def on_audit(self, entry):
         """Flag privilege escalation and destructive bursts; no blind role undo or blanket lockdown."""
@@ -637,7 +643,7 @@ class RaidGuard:
             return False
         # Schedule the timeout first and delete concurrently; DM/log delivery never delays containment.
         if isinstance(author, discord.Member):
-            await asyncio.gather(self.contain(guild, author, reason), self.queue_delete(message))
+            await asyncio.gather(self.contain(guild, author, reason, evidence=message.content), self.queue_delete(message))
         else:
             await self.queue_delete(message)
             await self.report("Raid Guard — webhook message", f"Deleted/attempted removal: {message.id}\nReason: {reason}")
