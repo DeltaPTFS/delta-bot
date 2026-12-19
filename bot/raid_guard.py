@@ -26,13 +26,16 @@ def normalized(content):
 
 
 class RaidReview(discord.ui.View):
+    """One shared decision, with a distinct affirmative vote from each founder."""
     def __init__(self, guard, guild, suspect, reason, reviewers):
         super().__init__(timeout=86400)
         self.guard, self.guild, self.suspect = guard, guild, suspect
         self.reason, self.reviewers = reason, frozenset(reviewers)
         self.messages = []
+        self.approvals = set()
         self.lock = asyncio.Lock()
         self.resolved = False
+        self.status = None
 
     async def interaction_check(self, interaction):
         if interaction.user.id not in self.reviewers or interaction.user.id not in self.guard.reviewers(self.guild):
@@ -40,9 +43,20 @@ class RaidReview(discord.ui.View):
             return False
         return True
 
+    async def sync_messages(self, status):
+        self.status = status
+        for message in list(self.messages):
+            try:
+                await message.edit(content=status, view=self)
+            except discord.HTTPException as exc:
+                log.warning("Could not update raid review DM %s: %s", message.id, exc)
+
     async def decide(self, interaction, ban):
         await interaction.response.defer()
         async with self.lock:
+            if interaction.user.id not in self.reviewers or interaction.user.id not in self.guard.reviewers(self.guild):
+                await interaction.followup.send("You are not authorized to decide this case.")
+                return
             if self.resolved:
                 await interaction.followup.send("This case has already been decided.")
                 return
@@ -50,44 +64,54 @@ class RaidReview(discord.ui.View):
                 if self.suspect.id == self.guild.owner_id or self.suspect.id in self.guard.reviewers(self.guild):
                     await interaction.followup.send("Protected leadership account; manual review required.")
                     return
+                self.approvals.add(interaction.user.id)
+                count = len(self.approvals)
+                self.approve.label = f"Approved ({count}/2)"
+                if not FOUNDER_IDS.issubset(self.approvals):
+                    await self.sync_messages(f"Approved ({count}/2). Waiting for the other founder. No ban has been issued.")
+                    await interaction.followup.send(f"Your approval is recorded ({count}/2). Both founders must approve.")
+                    return
                 try:
                     await self.guild.ban(discord.Object(id=self.suspect.id), delete_message_seconds=604800,
-                                         reason=f"Delta Raid Guard: approved by {interaction.user.id}")
+                                         reason="Delta Raid Guard: unanimously approved by both verified founders")
                 except discord.HTTPException as exc:
                     log.warning("Raid ban failed: %s", exc)
-                    await interaction.followup.send("Ban failed. Check Ban Members permission and role hierarchy.")
+                    self.approve.label = "Approved (2/2) — Retry Ban"
+                    await self.sync_messages("Approved (2/2), but the ban failed. Check permissions and retry.")
+                    await interaction.followup.send("Ban failed. Check Ban Members permission and role hierarchy, then retry.")
                     return
             self.resolved = True
-            result = "Banned; Discord requested deletion of the past 7 days of messages." if ban else "Ban declined; existing protective timeout remains."
+            result = "Approved (2/2). Banned; Discord requested deletion of the past 7 days of messages." if ban else "Ban declined by a founder; existing protective timeout remains."
+            if not ban:
+                self.decline.label = "Declined"
             for child in self.children:
                 child.disabled = True
-            for message in self.messages:
-                try:
-                    await message.edit(content=result, view=self)
-                except discord.HTTPException:
-                    pass
+            await self.sync_messages(result)
             await interaction.followup.send(result)
-            await self.guard.report("Raid review decision", f"User ID: {self.suspect.id}\nReviewer ID: {interaction.user.id}\n{result}")
-            self.guard.pending.pop(self.suspect.id, None)
+            voters = ", ".join(str(uid) for uid in sorted(self.approvals)) or "None"
+            await self.guard.report("Raid review decision", f"User ID: {self.suspect.id}\nApprovals: {voters}\nFinal reviewer ID: {interaction.user.id}\n{result}")
+            if self.guard.pending.get(self.suspect.id) is self:
+                self.guard.pending.pop(self.suspect.id, None)
             self.stop()
 
-    @discord.ui.button(label="Yes — Ban & Purge", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="Approve (0/2)", style=discord.ButtonStyle.success)
     async def approve(self, interaction, button):
         await self.decide(interaction, True)
 
-    @discord.ui.button(label="No — Do Not Ban", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="No — Do Not Ban", style=discord.ButtonStyle.danger)
     async def decline(self, interaction, button):
         await self.decide(interaction, False)
 
     async def on_timeout(self):
-        self.guard.pending.pop(self.suspect.id, None)
-        for child in self.children:
-            child.disabled = True
-        for message in self.messages:
-            try:
-                await message.edit(view=self)
-            except discord.HTTPException:
-                pass
+        async with self.lock:
+            if self.resolved:
+                return
+            self.resolved = True
+            if self.guard.pending.get(self.suspect.id) is self:
+                self.guard.pending.pop(self.suspect.id, None)
+            for child in self.children:
+                child.disabled = True
+            await self.sync_messages(f"Review expired ({len(self.approvals)}/2). No ban was issued.")
 
 
 class RaidGuard:
@@ -158,12 +182,15 @@ class RaidGuard:
         view = RaidReview(self, guild, suspect, reason, reviewers)
         self.pending[suspect.id] = view
         embed = discord.Embed(title="Delta Raid Guard | Ban approval", color=0xC8102E,
-                              description=f"Username: {discord.utils.escape_markdown(str(suspect))}\nUser ID: {suspect.id}\nReason: {reason}\nBan and purge the recent messages?")
+                              description=f"Username: {discord.utils.escape_markdown(str(suspect))}\nUser ID: {suspect.id}\nReason: {reason}\nBoth Cookie and GRAH must approve before the bot bans and purges recent messages.")
         for uid in reviewers:
             try:
                 user = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
                 message = await user.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
-                view.messages.append(message)
+                async with view.lock:
+                    view.messages.append(message)
+                    if view.status is not None:
+                        await view.sync_messages(view.status)
             except discord.HTTPException as exc:
                 log.warning("Could not DM raid reviewer %s: %s", uid, exc)
         if not view.messages:

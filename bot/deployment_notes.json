@@ -1,15 +1,18 @@
 {
-  "title": "Maximum Raid Guard",
-  "summary": "Emergency raid protection for Delta Main; founder-reviewed bans.",
+  "title": "Two-Founder Raid Approval",
+  "summary": "Both Cookie and GRAH must independently approve a raid ban.",
   "added": [
-    "Native Discord AutoMod and server-wide anti-spam, role/mass ping, links, attachment and join-surge detection.",
-    "Private ban review DMs to both verified founders; approved bans purge up to 7 days of messages."
+    "Synchronized ban-review approval buttons display 0/2, 1/2 and 2/2 in both founder DMs."
   ],
   "changed": [
-    "Suspicious accounts are temporarily contained while awaiting a founder decision."
+    "Permanent raid bans and seven-day message purges require both verified founders. Either founder can decline; duplicate votes do not count."
   ],
   "removed": [],
   "history": [
+    {
+      "version": "3.0.7",
+      "summary": "Emergency raid protection for Delta Main; founder-reviewed bans."
+    },
     {
       "version": "3.0.6",
       "summary": "HelpDesk is dedicated to support and ticket operations; website release monitoring is owned by deltaptfs-bot."
@@ -35,6 +38,6 @@
       "summary": "Ticket command sync and deployment notification reliability."
     }
   ],
-  "release_version": "3.0.7",
+  "release_version": "3.0.8",
   "announce_on_final_deployment": true
 }
