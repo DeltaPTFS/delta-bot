@@ -6,7 +6,7 @@ import logging
 import re
 import time
 import unicodedata
-from collections import deque
+from collections import Counter, deque
 from datetime import timedelta
 
 import discord
@@ -22,7 +22,48 @@ TIMEOUT = timedelta(hours=1)
 
 
 def normalized(content):
-    return " ".join(unicodedata.normalize("NFKC", content).casefold().split())
+    value = unicodedata.normalize("NFKC", content).casefold()
+    return " ".join("".join(ch for ch in value if unicodedata.category(ch) != "Cf").split())
+
+
+def content_flood(content):
+    """Require substantial repeated content, not casual emojis or short reactions."""
+    raw = content or ""
+    text = normalized(raw)
+    if len(text) < 80:
+        return None
+    chars = [ch for ch in raw if not ch.isspace()]
+    symbols = sum(unicodedata.category(ch) in {"So", "Sk"} for ch in chars)
+    punctuation = sum(ch in "!?⚠‼" for ch in chars)
+    if symbols >= 30 and symbols >= len(chars) * .35:
+        return "Excessive emoji/symbol flooding inside one message"
+    if punctuation >= 55 and punctuation >= len(chars) * .35:
+        return "Excessive punctuation flooding inside one message"
+    words = re.findall(r"\w+", text)
+    if len(words) >= 20:
+        grams = Counter(tuple(words[i:i+5]) for i in range(len(words)-4))
+        if any(n >= 4 and 5*n >= len(words)*.4 for n in grams.values()):
+            return "Repeated phrase flooding inside one message"
+    if re.search(r"([!?\w])\1{39,}", text):
+        return "Excessive repeated-character flooding"
+    return None
+
+RISKY_PERMISSIONS = ("administrator", "manage_guild", "manage_roles", "manage_channels",
+                     "manage_webhooks", "ban_members", "kick_members", "mention_everyone")
+
+
+def privilege_changes(entry):
+    """Report privilege expansions without silently reverting legitimate promotions."""
+    action = entry.action.name
+    if action in {"role_create", "role_update", "overwrite_create", "overwrite_update"}:
+        before = getattr(entry.before, "permissions", None) or getattr(entry.before, "allow", None)
+        after = getattr(entry.after, "permissions", None) or getattr(entry.after, "allow", None)
+        return [name for name in RISKY_PERMISSIONS if getattr(after, name, False) and not getattr(before, name, False)]
+    if action == "member_role_update":
+        before = {role.id for role in (getattr(entry.before, "roles", None) or [])}
+        return sorted({name for role in (getattr(entry.after, "roles", None) or []) if role.id not in before
+                       for name in RISKY_PERMISSIONS if getattr(getattr(role, "permissions", None), name, False)})
+    return []
 
 
 class RaidReview(discord.ui.View):
@@ -125,6 +166,9 @@ class RaidGuard:
         self.bot, self.guild_id = bot, guild_id
         self.activity = {}
         self.audit_activity = {}
+        self.native_activity = {}
+        self.security_alerts = {}
+        self.campaigns = {}
         self.webhook_seen = {}
         self.started_at = discord.utils.utcnow()
         self.webhook_scan_at = 0
@@ -165,8 +209,16 @@ class RaidGuard:
             for name, trigger in rules:
                 name = RULE_PREFIX + name
                 match = next((r for r in existing if r.name == name and r.trigger.type == trigger.type), None)
-                # Discord permits only one spam and mention rule. Preserve any
-                # unrelated existing rule rather than overwriting it.
+                # Discord permits only one spam/mention rule. Reuse existing rules without changing them.
+                if match is None and trigger.type in {kinds.spam, kinds.mention_spam}:
+                    existing_type = next((r for r in existing if r.trigger.type == trigger.type), None)
+                    if existing_type is not None:
+                        if existing_type.enabled:
+                            self.native_ids.add(existing_type.id)
+                            log.info("Raid Guard monitoring existing AutoMod rule %s", existing_type.name)
+                        else:
+                            log.warning("Existing AutoMod rule %s is disabled; runtime checks remain active", existing_type.name)
+                        continue
                 actions = [discord.AutoModRuleAction(custom_message="Delta Raid Guard blocked this message.")]
                 try:
                     if match:
@@ -222,17 +274,46 @@ class RaidGuard:
                 log.warning("Raid timeout failed for %s: %s", member.id, exc)
         await self.review(guild, member, reason)
 
+    async def security_notice(self, guild, key, title, description):
+        now = time.monotonic()
+        self.security_alerts = {k: v for k, v in self.security_alerts.items() if now - v < 300}
+        if key in self.security_alerts:
+            return
+        self.security_alerts[key] = now
+        await self.report(title, description)
+        for uid in self.reviewers(guild):
+            try:
+                user = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
+                await user.send(f"**{title}**\n{description}", allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException as exc:
+                log.warning("Security notice DM failed: %s", exc)
+
     async def on_native(self, execution):
-        if execution.guild_id != self.guild_id or execution.rule_id not in self.native_ids:
+        kinds = discord.AutoModRuleTriggerType
+        trigger = execution.rule_trigger_type
+        if execution.guild_id != self.guild_id or (execution.rule_id not in self.native_ids and trigger not in {kinds.spam, kinds.mention_spam}):
+            return
+        if execution.action.type != discord.AutoModRuleActionType.block_message:
             return
         guild = self.bot.get_guild(self.guild_id)
         if guild is None:
             return
+        now = time.monotonic()
+        if len(self.native_activity) > 1000:
+            self.native_activity = {k: v for k, v in self.native_activity.items() if v and now-v[-1] < WINDOW}
+        recent = self.native_activity.setdefault(execution.user_id, deque(maxlen=10))
+        while recent and now-recent[0] >= WINDOW:
+            recent.popleft()
+        recent.append(now)
+        content = getattr(execution, "content", "") or ""
+        strong = bool(MASS_PING.search(content) or content_flood(content) or trigger == kinds.mention_spam or execution.rule_id in self.native_ids and trigger == kinds.keyword)
+        if not strong and len(recent) < 2:
+            return  # One ambiguous spam block stays an AutoMod block only.
         try:
             member = guild.get_member(execution.user_id) or await guild.fetch_member(execution.user_id)
         except discord.HTTPException:
             return
-        await self.contain(guild, member, "Discord AutoMod blocked a raid-pattern message")
+        await self.contain(guild, member, "Discord AutoMod blocked high-confidence or repeated raid-pattern messages")
 
     async def on_join(self, member):
         if member.guild.id != self.guild_id or member.bot:
@@ -241,16 +322,12 @@ class RaidGuard:
         while self.joins and now - self.joins[0][0] >= WINDOW:
             self.joins.popleft()
         self.joins.append((now, member))
-        recent = list(self.joins)
-        if len(recent) >= 5:
-            new_raid = now >= self.raid_until
+        if len(self.joins) >= 5 and now >= self.raid_until:
             self.raid_until = now + 600
-            if new_raid:
-                await self.report("Raid Guard — join surge", f"{len(recent)} members joined in 60 seconds. Enhanced restrictions for 10 minutes.")
-            targets = [item[1] for item in recent] if new_raid else [member]
-            await asyncio.gather(*(self.contain(member.guild, target, "Rapid join surge") for target in targets))
-        elif now < self.raid_until or (discord.utils.utcnow() - member.created_at) < timedelta(days=1):
-            await self.contain(member.guild, member, "New account or active join raid")
+            await self.security_notice(member.guild, "join-surge", "Raid Guard — join surge",
+                                       f"{len(self.joins)} joins in 60 seconds. Elevated message monitoring for 10 minutes; joins alone do not cause punishment.")
+        elif len(self.joins) >= 5:
+            self.raid_until = now + 600
 
     async def webhook_alert(self, guild, text):
         await self.report("Raid Guard — unauthorized webhook", text)
@@ -327,28 +404,50 @@ class RaidGuard:
             await self.webhook_alert(guild, f"**Delta Main — Webhook violation**\nCreator not attributable; {details}. No automatic ban was issued.")
 
     async def on_audit(self, entry):
-        """Flag bursts of destructive admin changes; never undo legitimate changes blindly."""
+        """Flag privilege escalation and destructive bursts; no blind role undo or blanket lockdown."""
         if entry.action == discord.AuditLogAction.webhook_create:
             await self.on_webhook_create(entry)
             return
         actor = entry.user
-        if actor is None or actor.id == getattr(self.bot.user, "id", None) or actor.id in self.reviewers(entry.guild):
+        if actor is None or actor.id == getattr(self.bot.user, "id", None):
             return
-        if entry.action.name not in {"channel_delete", "role_delete", "ban", "kick", "member_prune", "webhook_create", "bot_add"}:
+        kind = entry.action.name
+        target = getattr(entry.target, "id", "unknown")
+        risky = privilege_changes(entry)
+        if risky and (actor.id not in self.reviewers(entry.guild) or 'administrator' in risky):
+            await self.security_notice(entry.guild, (actor.id, "privilege"), "Raid Guard — privilege escalation",
+                                       f"Actor: {actor} ({actor.id}) | Target: {target}\nNew permissions: {', '.join(risky)}\nReview the audit log; no role changes were reverted.")
+        if kind in {"bot_add", "automod_rule_delete", "auto_moderation_rule_delete"} or (kind in {"automod_rule_update", "auto_moderation_rule_update"} and actor.id not in self.reviewers(entry.guild)):
+            await self.security_notice(entry.guild, (actor.id, kind), "Raid Guard — security configuration change",
+                                       f"Actor: {actor} ({actor.id}) | Action: {kind} | Target: {target}")
+        if kind == "guild_update":
+            lowered = [name for name in ("verification_level", "explicit_content_filter", "mfa_level")
+                       if getattr(getattr(entry.after, name, None), "value", 99) < getattr(getattr(entry.before, name, None), "value", 0)]
+            if lowered:
+                await self.security_notice(entry.guild, (actor.id, "weakened-security"), "Raid Guard — security level lowered",
+                                           f"Actor: {actor} ({actor.id}) | Settings: {chr(44).join(lowered)}")
+        if kind not in {"channel_delete", "role_delete", "ban", "kick", "member_prune", "bot_add", "automod_rule_delete", "auto_moderation_rule_delete"}:
             return
         now = time.monotonic()
         if len(self.audit_activity) >= 1000:
-            self.audit_activity = {k: v for k, v in self.audit_activity.items() if v and now - v[-1] < WINDOW}
+            self.audit_activity = {k: v for k, v in self.audit_activity.items() if v and now - v[-1][0] < WINDOW}
         actions = self.audit_activity.setdefault(actor.id, deque(maxlen=20))
-        while actions and now - actions[0] >= WINDOW:
+        while actions and now - actions[0][0] >= WINDOW:
             actions.popleft()
-        actions.append(now)
-        if len(actions) == 4:
+        actions.append((now, kind))
+        destructive = sum(a[1] in {"channel_delete", "role_delete", "automod_rule_delete", "auto_moderation_rule_delete"} for a in actions)
+        if len(actions) == 4 or destructive == 2 and kind in {"channel_delete", "role_delete", "automod_rule_delete", "auto_moderation_rule_delete"}:
+            await self.security_notice(entry.guild, (actor.id, "destructive"), "Raid Guard — destructive activity surge",
+                                       f"Actor: {actor} ({actor.id}) | {len(actions)} destructive/moderation events in 60 seconds. No automatic role removal.")
+            if actor.id in self.reviewers(entry.guild) or actor.id == entry.guild.owner_id:
+                return
             try:
                 member = entry.guild.get_member(actor.id) or await entry.guild.fetch_member(actor.id)
             except discord.HTTPException:
                 return
-            await self.contain(entry.guild, member, "Repeated destructive administrative actions in 60 seconds")
+            # A moderation-only burst may be normal raid cleanup. Request manual review only when destructive changes occur.
+            if destructive >= 2 or any(a[1] == "bot_add" for a in actions):
+                await self.review(entry.guild, member, "Repeated destructive administrative actions in 60 seconds")
 
     async def inspect(self, message):
         guild = message.guild
@@ -367,11 +466,15 @@ class RaidGuard:
                 self.bot._automod_deletions.discard(message.id)
                 log.warning("Prohibited webhook message deletion failed: %s", exc)
             return True
+        # Keep authorized integrations and normal bot traffic operational; inspect only obvious bot-content floods.
+        if message.webhook_id or (message.author.bot and not content_flood(message.content)):
+            return False
         now = time.monotonic()
         if now - self.last_prune > WINDOW:
             self.last_prune = now
             self.activity = {k: v for k, v in self.activity.items() if v and now - v[-1][0] < WINDOW}
             self.alerted = {k: v for k, v in self.alerted.items() if now - v < 600}
+            self.campaigns = {k: v for k, v in self.campaigns.items() if v and now-v[-1][0] < 20}
         author = message.author
         text = normalized(message.content or "")
         ping = bool(MASS_PING.search(text) or message.mention_everyone or message.role_mentions)
@@ -385,18 +488,28 @@ class RaidGuard:
         duplicates = sum(bool(fingerprint) and row[1] == fingerprint for row in entries)
         permissions = getattr(author, "guild_permissions", None)
         trusted = bool(permissions and permissions.manage_guild)
-        reason = None
-        if ping and (not trusted or prior_pings or len(message.role_mentions) > 1):
+        reason = content_flood(message.content)
+        # Coordinated copy/paste floods across accounts; don't penalize short greetings or routine bot notices.
+        if len(text) >= 100 and not author.bot:
+            campaign = self.campaigns.setdefault(text, deque(maxlen=20))
+            while campaign and now-campaign[0][0] >= 20:
+                campaign.popleft()
+            campaign.append((now, author.id))
+            if len({row[1] for row in campaign}) >= 3:
+                reason = reason or "Coordinated long-message flood from multiple accounts"
+        if reason:
+            pass
+        elif ping and (not trusted or prior_pings or len(message.role_mentions) > 1):
             reason = "Unauthorized or repeated mass/role ping within 60 seconds"
         elif len(message.mentions) + len(message.role_mentions) > 3:
             reason = "Excessive mentions"
-        elif duplicates >= 3 or ratelimit >= 5 or len(entries) >= 12:
+        elif (duplicates >= 3 and len(fingerprint) >= 20) or ratelimit >= 8 or len(entries) >= 20:
             reason = "Rapid or repeated message spam"
-        elif message.attachments and len(message.attachments) >= 4:
+        elif len(message.attachments) >= 8 and ratelimit >= 3:
             reason = "Attachment flooding"
-        elif len(LINK.findall(text)) >= 3 or (INVITE.search(text) and not trusted):
+        elif (len(LINK.findall(text)) >= 5 and not trusted) or (INVITE.search(text) and not trusted):
             reason = "Invite/link spam"
-        elif now < self.raid_until and (ping or LINK.search(text) or duplicates >= 2):
+        elif now < self.raid_until and getattr(message.author, "joined_at", None) is not None and (discord.utils.utcnow() - message.author.joined_at) < timedelta(minutes=15) and (duplicates >= 2 and len(fingerprint) >= 40):
             reason = "Suspicious message during active raid"
         if reason is None:
             return False

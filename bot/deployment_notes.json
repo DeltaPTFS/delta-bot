@@ -1,15 +1,22 @@
 {
-  "title": "Webhook Review and Approval Logging",
-  "summary": "Webhook containment stays automatic, but creator bans and purges require both founders’ approvals.",
+  "title": "Long-term Raid Defense",
+  "summary": "Corroborated raid and insider-risk monitoring with fewer false positives.",
   "added": [
-    "Webhook incident DMs with synchronized approval counters to Cookie and GRAH.",
-    "Security logs identify each approval, decline and final decision by username and ID."
+    "Single-message emoji, symbol, punctuation, repeated-character and phrase flood checks.",
+    "Coordinated copy/paste flood detection across members and channels.",
+    "Existing AutoMod spam and mention rules feed founder review without duplicate rule creation.",
+    "Founder alerts for dangerous permission grants, bot additions, security-rule changes and destructive administrative bursts."
   ],
   "changed": [
-    "Removed automatic webhook-creator bans; ordinary raid and webhook creator bans both require 2/2 approval."
+    "Join waves elevate monitoring without punishing new members solely for joining.",
+    "Normal bot traffic, short replies and common announcements avoid unnecessarily aggressive new rate limits."
   ],
   "removed": [],
   "history": [
+    {
+      "version": "3.0.10",
+      "summary": "Webhook containment stays automatic, but creator bans and purges require both founders’ approvals."
+    },
     {
       "version": "3.0.9",
       "summary": "Unauthorized webhook creation is an immediate ban and message purge exception to the dual-approval policy."
@@ -47,6 +54,6 @@
       "summary": "Ticket command sync and deployment notification reliability."
     }
   ],
-  "release_version": "3.0.10",
+  "release_version": "3.0.11",
   "announce_on_final_deployment": true
 }
