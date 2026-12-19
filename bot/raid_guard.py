@@ -170,6 +170,8 @@ class RaidGuard:
         self.containment = {}
         self.quarantine = {}
         self.direct_mentions = {}
+        self.delete_queues = {}
+        self.delete_tasks = {}
         self.security_alerts = {}
         self.campaigns = {}
         self.webhook_seen = {}
@@ -517,22 +519,61 @@ class RaidGuard:
             if destructive >= 2 or any(a[1] == "bot_add" for a in actions):
                 await self.review(entry.guild, member, "Repeated destructive administrative actions in 60 seconds")
 
+    async def queue_delete(self, message):
+        # One short-lived worker per channel, batching only messages already identified as spam.
+        self.bot._automod_deletions.add(message.id)
+        if len(self.bot._automod_deletions) > 10000:
+            self.bot._automod_deletions.pop()
+        channel_id = message.channel.id
+        self.delete_queues.setdefault(channel_id, {})[message.id] = message
+        if channel_id not in self.delete_tasks:
+            self.delete_tasks[channel_id] = asyncio.create_task(self.drain_deletions(channel_id))
+        await asyncio.shield(self.delete_tasks[channel_id])
+
+    async def drain_deletions(self, channel_id):
+        pending = self.delete_queues[channel_id]
+        try:
+            while pending:
+                await asyncio.sleep(0.1)
+                batch = [pending.pop(key) for key in list(pending)[:100]]
+                cutoff = discord.utils.utcnow() - timedelta(days=14)
+                fresh = [m for m in batch if m.created_at > cutoff]
+                if len(fresh) >= 2 and hasattr(fresh[0].channel, "delete_messages"):
+                    try:
+                        await fresh[0].channel.delete_messages(fresh, reason="Delta Raid Guard: confirmed spam")
+                        ids = {m.id for m in fresh}
+                        batch = [m for m in batch if m.id not in ids]
+                    except discord.HTTPException as exc:
+                        if exc.status == 429:
+                            log.warning("Raid bulk deletion rate limited; allowing Discord REST client backoff: %s", exc)
+                            await asyncio.sleep(max(2.0, float(getattr(exc.response, 'headers', {}).get('Retry-After', 2))))
+                            try:
+                                await fresh[0].channel.delete_messages(fresh, reason="Delta Raid Guard: confirmed spam")
+                            except discord.HTTPException as retry:
+                                log.warning("Raid bulk delete retry failed: %s", retry)
+                            ids = {m.id for m in fresh}
+                            batch = [m for m in batch if m.id not in ids]
+                        else:
+                            log.warning("Raid bulk deletion failed; trying individual deletions: %s", exc)
+                for message in batch:
+                    try:
+                        await message.delete()
+                    except discord.NotFound:
+                        pass
+                    except discord.HTTPException as exc:
+                        self.bot._automod_deletions.discard(message.id)
+                        log.warning("Raid deletion failed: %s", exc)
+        finally:
+            self.delete_queues.pop(channel_id, None)
+            self.delete_tasks.pop(channel_id, None)
+
     async def inspect(self, message):
         guild = message.guild
         if guild is None or guild.id != self.guild_id or message.author.id == getattr(self.bot.user, "id", None):
             return False
         # Native interaction responses are application-generated, not user-created webhooks.
         if message.webhook_id and not (getattr(message, "interaction_metadata", None) or getattr(message, "interaction", None)):
-            self.bot._automod_deletions.add(message.id)
-            if len(self.bot._automod_deletions) > 10000:
-                self.bot._automod_deletions.pop()
-            try:
-                await message.delete()
-            except discord.NotFound:
-                pass
-            except discord.HTTPException as exc:
-                self.bot._automod_deletions.discard(message.id)
-                log.warning("Prohibited webhook message deletion failed: %s", exc)
+            await self.queue_delete(message)
             return True
         # Keep authorized integrations and normal bot traffic operational; inspect only obvious bot-content floods.
         if message.webhook_id or (message.author.bot and not content_flood(message.content)):
@@ -595,20 +636,9 @@ class RaidGuard:
         if reason is None:
             return False
         # Schedule the timeout first and delete concurrently; DM/log delivery never delays containment.
-        async def delete_now():
-            self.bot._automod_deletions.add(message.id)
-            if len(self.bot._automod_deletions) > 10000:
-                self.bot._automod_deletions.pop()
-            try:
-                await message.delete()
-            except discord.NotFound:
-                pass
-            except discord.HTTPException as exc:
-                self.bot._automod_deletions.discard(message.id)
-                log.warning("Raid message deletion failed: %s", exc)
         if isinstance(author, discord.Member):
-            await asyncio.gather(self.contain(guild, author, reason), delete_now())
+            await asyncio.gather(self.contain(guild, author, reason), self.queue_delete(message))
         else:
-            await delete_now()
+            await self.queue_delete(message)
             await self.report("Raid Guard — webhook message", f"Deleted/attempted removal: {message.id}\nReason: {reason}")
         return True

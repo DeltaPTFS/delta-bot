@@ -1,16 +1,21 @@
 {
-  "title": "Rapid 24-Hour Raid Containment",
-  "summary": "Immediate 24-hour timeouts and concurrent spam removal; native mention-spam timeout and rotating ping protection.",
+  "title": "Faster Raid Containment and Batch Cleanup",
+  "summary": "24-hour automatic raid timeouts, native pre-delivery mention blocking, and batched spam removal.",
   "added": [
     "Native AutoMod mention rule blocks before delivery and imposes a 24-hour timeout when Discord allows.",
     "Concurrent timeout and message deletion with short containment bridge and rotating mention detection.",
-    "Founder DMs and approval logs report the timeout outcome; webhook creators receive temporary containment when permitted."
+    "Founder DMs and approval logs report the timeout outcome; webhook creators receive temporary containment when permitted.",
+    "Per-channel spam deletion batches reduce individual REST requests during raids."
   ],
   "changed": [
     "Confirmed raid timeouts increased from one hour to 24 hours; permanent bans still require both founders."
   ],
   "removed": [],
   "history": [
+    {
+      "version": "3.0.12",
+      "summary": "Immediate 24-hour containment and native mention-spam timeout."
+    },
     {
       "version": "3.0.11",
       "summary": "Corroborated raid and insider-risk monitoring with fewer false positives."
