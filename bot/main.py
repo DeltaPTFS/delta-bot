@@ -28,6 +28,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
+from raid_guard import RaidGuard
 
 load_dotenv()
 
@@ -2557,6 +2558,7 @@ class DeltaBot(commands.Bot):
         )
         self._rr_lock = asyncio.Lock()
         self._automod_deletions: set[int] = set()
+        self.raid_guard = RaidGuard(self, GUILD_ID)
         self._dm_prompted_users: set[int] = set()
         # Runtime ticket sanctions. Values are (kind, UNIX expiry); None expiry is permanent.
         self.ticket_restrictions: dict[int, tuple[str, float | None]] = {}
@@ -2671,6 +2673,7 @@ class DeltaBot(commands.Bot):
         self._validate_startup_configuration(authorized_guild)
         if authorized_guild is not None:
             await self._grant_executive_ticket_access(authorized_guild)
+            await self.raid_guard.install_native(authorized_guild)
         # A push is not necessarily the last deployment of this release.
         # Schedule only the finalized version, and never reschedule on reconnect.
         if release_announcement_ready():
@@ -2923,6 +2926,7 @@ class DeltaBot(commands.Bot):
         """Discord audit events supply authoritative moderator attribution."""
         if entry.guild.id != GUILD_ID:
             return
+        await self.raid_guard.on_audit(entry)
         action = entry.action.name
         # Message deletes have separate gateway logs; this records the moderator action.
         target = entry.target
@@ -2952,6 +2956,14 @@ class DeltaBot(commands.Bot):
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         if payload.guild_id != GUILD_ID or payload.cached_message is not None or "content" not in payload.data:
             return
+        channel = self.get_channel(payload.channel_id)
+        if channel is not None and hasattr(channel, "fetch_message"):
+            try:
+                edited = await channel.fetch_message(payload.message_id)
+                if await self.raid_guard.inspect(edited):
+                    return
+            except discord.HTTPException:
+                pass
         if payload.data.get("author", {}).get("bot"):
             return
         await self._send_server_log("Message Edited (uncached)",
@@ -2961,6 +2973,7 @@ class DeltaBot(commands.Bot):
     async def on_automod_action(self, execution: discord.AutoModAction) -> None:
         if execution.guild_id != GUILD_ID:
             return
+        await self.raid_guard.on_native(execution)
         await self._send_server_log("Discord AutoMod Action",
             f"**Member:** <@{execution.user_id}>\n**Rule ID:** `{execution.rule_id}`\n"
             f"**Action:** {execution.action}\n**Channel:** <#{execution.channel_id}>",
@@ -2976,6 +2989,7 @@ class DeltaBot(commands.Bot):
 
     async def on_member_join(self, member: discord.Member) -> None:
         if member.guild.id == GUILD_ID:
+            await self.raid_guard.on_join(member)
             await self._send_server_log(
                 "Member Joined",
                 f"**Member:** {member.mention} (`{member.id}`)\n"
@@ -3042,6 +3056,10 @@ class DeltaBot(commands.Bot):
             or before.content == after.content
         ):
             return
+        if await self.raid_guard.inspect(after):
+            return
+        if after.author.bot:
+            return
         if await self._moderate_lounge_message(after):
             return
         await self._send_server_log(
@@ -3086,6 +3104,8 @@ class DeltaBot(commands.Bot):
 
     async def on_message(self, message: discord.Message) -> None:
         """Relay customer DMs and claimed support-channel replies."""
+        if await self.raid_guard.inspect(message):
+            return
         if message.author.bot:
             return
 

@@ -1,0 +1,289 @@
+"""Strict Delta Main raid protection; never permanently ban without human approval."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+import unicodedata
+from collections import deque
+from datetime import timedelta
+
+import discord
+
+log = logging.getLogger(__name__)
+FOUNDER_IDS = frozenset({1263248306264608871, 874702650845843466})
+MASS_PING = re.compile(r"(?i)@(?:everyone|here)\b|<@&[0-9]+>")
+INVITE = re.compile(r"(?i)(?:discord(?:app)?\.com/invite/|discord\.gg/)")
+LINK = re.compile(r"(?i)https?://|www\.")
+RULE_PREFIX = "Delta Raid Guard — "
+WINDOW = 60
+TIMEOUT = timedelta(hours=1)
+
+
+def normalized(content):
+    return " ".join(unicodedata.normalize("NFKC", content).casefold().split())
+
+
+class RaidReview(discord.ui.View):
+    def __init__(self, guard, guild, suspect, reason, reviewers):
+        super().__init__(timeout=86400)
+        self.guard, self.guild, self.suspect = guard, guild, suspect
+        self.reason, self.reviewers = reason, frozenset(reviewers)
+        self.messages = []
+        self.lock = asyncio.Lock()
+        self.resolved = False
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id not in self.reviewers or interaction.user.id not in self.guard.reviewers(self.guild):
+            await interaction.response.send_message("You are not authorized to decide this case.", ephemeral=True)
+            return False
+        return True
+
+    async def decide(self, interaction, ban):
+        await interaction.response.defer()
+        async with self.lock:
+            if self.resolved:
+                await interaction.followup.send("This case has already been decided.")
+                return
+            if ban:
+                if self.suspect.id == self.guild.owner_id or self.suspect.id in self.guard.reviewers(self.guild):
+                    await interaction.followup.send("Protected leadership account; manual review required.")
+                    return
+                try:
+                    await self.guild.ban(discord.Object(id=self.suspect.id), delete_message_seconds=604800,
+                                         reason=f"Delta Raid Guard: approved by {interaction.user.id}")
+                except discord.HTTPException as exc:
+                    log.warning("Raid ban failed: %s", exc)
+                    await interaction.followup.send("Ban failed. Check Ban Members permission and role hierarchy.")
+                    return
+            self.resolved = True
+            result = "Banned; Discord requested deletion of the past 7 days of messages." if ban else "Ban declined; existing protective timeout remains."
+            for child in self.children:
+                child.disabled = True
+            for message in self.messages:
+                try:
+                    await message.edit(content=result, view=self)
+                except discord.HTTPException:
+                    pass
+            await interaction.followup.send(result)
+            await self.guard.report("Raid review decision", f"User ID: {self.suspect.id}\nReviewer ID: {interaction.user.id}\n{result}")
+            self.guard.pending.pop(self.suspect.id, None)
+            self.stop()
+
+    @discord.ui.button(label="Yes — Ban & Purge", style=discord.ButtonStyle.danger)
+    async def approve(self, interaction, button):
+        await self.decide(interaction, True)
+
+    @discord.ui.button(label="No — Do Not Ban", style=discord.ButtonStyle.secondary)
+    async def decline(self, interaction, button):
+        await self.decide(interaction, False)
+
+    async def on_timeout(self):
+        self.guard.pending.pop(self.suspect.id, None)
+        for child in self.children:
+            child.disabled = True
+        for message in self.messages:
+            try:
+                await message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+
+class RaidGuard:
+    def __init__(self, bot, guild_id):
+        self.bot, self.guild_id = bot, guild_id
+        self.activity = {}
+        self.audit_activity = {}
+        self.joins = deque()
+        self.pending = {}
+        self.alerted = {}
+        self.raid_until = 0
+        self.native_ids = set()
+        self.native_lock = asyncio.Lock()
+        self.last_prune = 0
+
+    def reviewers(self, guild):
+        # Both verified Delta founders (Cookie and GRAH), as configured in crew-operations.
+        return FOUNDER_IDS
+
+    async def report(self, title, description):
+        await self.bot._send_server_log(title, description, color=0xC8102E)
+
+    async def install_native(self, guild):
+        if guild.id != self.guild_id:
+            return
+        async with self.native_lock:
+            if not guild.me or not guild.me.guild_permissions.manage_guild:
+                log.warning("Raid Guard native protection needs Manage Server")
+                return
+            try:
+                existing = await guild.fetch_automod_rules()
+            except discord.HTTPException as exc:
+                log.warning("Could not fetch AutoMod rules: %s", exc)
+                return
+            kinds = discord.AutoModRuleTriggerType
+            rules = [
+                ("Mass pings", discord.AutoModTrigger(type=kinds.keyword, regex_patterns=[r"(?i)@(?:everyone|here)\b", r"<@&[0-9]+>"])),
+                ("Mention spam", discord.AutoModTrigger(type=kinds.mention_spam, mention_limit=3, mention_raid_protection=True)),
+                ("Spam", discord.AutoModTrigger(type=kinds.spam)),
+            ]
+            for name, trigger in rules:
+                name = RULE_PREFIX + name
+                match = next((r for r in existing if r.name == name and r.trigger.type == trigger.type), None)
+                # Discord permits only one spam and mention rule. Preserve any
+                # unrelated existing rule rather than overwriting it.
+                actions = [discord.AutoModRuleAction(custom_message="Delta Raid Guard blocked this message.")]
+                try:
+                    if match:
+                        self.native_ids.add(match.id)
+                        if not match.enabled:
+                            await match.edit(enabled=True, reason="Enable Delta raid protection")
+                    else:
+                        rule = await guild.create_automod_rule(name=name, event_type=discord.AutoModRuleEventType.message_send,
+                                                             trigger=trigger, actions=actions, enabled=True,
+                                                             reason="Delta maximum raid protection")
+                        self.native_ids.add(rule.id)
+                except discord.HTTPException as exc:
+                    log.warning("Native raid rule %s unavailable: %s", name, exc)
+            log.info("Raid Guard native rules active: %s/3 (runtime checks also enabled)", len(self.native_ids))
+
+    async def review(self, guild, suspect, reason):
+        if suspect.id in self.pending or suspect.id in self.reviewers(guild):
+            return
+        if time.monotonic() - self.alerted.get(suspect.id, -1e9) < 300:
+            return
+        self.alerted[suspect.id] = time.monotonic()
+        reviewers = self.reviewers(guild)
+        view = RaidReview(self, guild, suspect, reason, reviewers)
+        self.pending[suspect.id] = view
+        embed = discord.Embed(title="Delta Raid Guard | Ban approval", color=0xC8102E,
+                              description=f"Username: {discord.utils.escape_markdown(str(suspect))}\nUser ID: {suspect.id}\nReason: {reason}\nBan and purge the recent messages?")
+        for uid in reviewers:
+            try:
+                user = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
+                message = await user.send(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+                view.messages.append(message)
+            except discord.HTTPException as exc:
+                log.warning("Could not DM raid reviewer %s: %s", uid, exc)
+        if not view.messages:
+            self.pending.pop(suspect.id, None)
+            view.stop()
+        await self.report("Raid Guard — review requested", f"User: {suspect.id}\nReason: {reason}\nDMs delivered: {len(view.messages)}/{len(reviewers)}")
+
+    async def contain(self, guild, member, reason):
+        if not isinstance(member, discord.Member) or member.id == guild.owner_id or member.id in self.reviewers(guild):
+            return
+        me = guild.me
+        if me and me.guild_permissions.moderate_members and member.top_role < me.top_role and not member.guild_permissions.administrator and not member.bot:
+            try:
+                if not member.is_timed_out() or member.timed_out_until < discord.utils.utcnow() + TIMEOUT:
+                    await member.timeout(TIMEOUT, reason=f"Delta Raid Guard: {reason}")
+            except discord.HTTPException as exc:
+                log.warning("Raid timeout failed for %s: %s", member.id, exc)
+        await self.review(guild, member, reason)
+
+    async def on_native(self, execution):
+        if execution.guild_id != self.guild_id or execution.rule_id not in self.native_ids:
+            return
+        guild = self.bot.get_guild(self.guild_id)
+        if guild is None:
+            return
+        try:
+            member = guild.get_member(execution.user_id) or await guild.fetch_member(execution.user_id)
+        except discord.HTTPException:
+            return
+        await self.contain(guild, member, "Discord AutoMod blocked a raid-pattern message")
+
+    async def on_join(self, member):
+        if member.guild.id != self.guild_id or member.bot:
+            return
+        now = time.monotonic()
+        while self.joins and now - self.joins[0][0] >= WINDOW:
+            self.joins.popleft()
+        self.joins.append((now, member))
+        recent = list(self.joins)
+        if len(recent) >= 5:
+            new_raid = now >= self.raid_until
+            self.raid_until = now + 600
+            if new_raid:
+                await self.report("Raid Guard — join surge", f"{len(recent)} members joined in 60 seconds. Enhanced restrictions for 10 minutes.")
+            targets = [item[1] for item in recent] if new_raid else [member]
+            await asyncio.gather(*(self.contain(member.guild, target, "Rapid join surge") for target in targets))
+        elif now < self.raid_until or (discord.utils.utcnow() - member.created_at) < timedelta(days=1):
+            await self.contain(member.guild, member, "New account or active join raid")
+
+    async def on_audit(self, entry):
+        """Flag bursts of destructive admin changes; never undo legitimate changes blindly."""
+        actor = entry.user
+        if actor is None or actor.id == getattr(self.bot.user, "id", None) or actor.id in self.reviewers(entry.guild):
+            return
+        if entry.action.name not in {"channel_delete", "role_delete", "ban", "kick", "member_prune", "webhook_create", "bot_add"}:
+            return
+        now = time.monotonic()
+        if len(self.audit_activity) >= 1000:
+            self.audit_activity = {k: v for k, v in self.audit_activity.items() if v and now - v[-1] < WINDOW}
+        actions = self.audit_activity.setdefault(actor.id, deque(maxlen=20))
+        while actions and now - actions[0] >= WINDOW:
+            actions.popleft()
+        actions.append(now)
+        if len(actions) == 4:
+            try:
+                member = entry.guild.get_member(actor.id) or await entry.guild.fetch_member(actor.id)
+            except discord.HTTPException:
+                return
+            await self.contain(entry.guild, member, "Repeated destructive administrative actions in 60 seconds")
+
+    async def inspect(self, message):
+        guild = message.guild
+        if guild is None or guild.id != self.guild_id or message.author.id == getattr(self.bot.user, "id", None):
+            return False
+        now = time.monotonic()
+        if now - self.last_prune > WINDOW:
+            self.last_prune = now
+            self.activity = {k: v for k, v in self.activity.items() if v and now - v[-1][0] < WINDOW}
+            self.alerted = {k: v for k, v in self.alerted.items() if now - v < 600}
+        author = message.author
+        text = normalized(message.content or "")
+        ping = bool(MASS_PING.search(text) or message.mention_everyone or message.role_mentions)
+        entries = self.activity.setdefault(author.id, deque(maxlen=60))
+        while entries and now - entries[0][0] >= WINDOW:
+            entries.popleft()
+        prior_pings = sum(row[2] for row in entries)
+        fingerprint = text or "|".join(a.filename for a in message.attachments)
+        entries.append((now, fingerprint, ping))
+        ratelimit = sum(now - row[0] < 5 for row in entries)
+        duplicates = sum(bool(fingerprint) and row[1] == fingerprint for row in entries)
+        permissions = getattr(author, "guild_permissions", None)
+        trusted = bool(permissions and permissions.manage_guild)
+        reason = None
+        if ping and (not trusted or prior_pings or len(message.role_mentions) > 1):
+            reason = "Unauthorized or repeated mass/role ping within 60 seconds"
+        elif len(message.mentions) + len(message.role_mentions) > 3:
+            reason = "Excessive mentions"
+        elif duplicates >= 3 or ratelimit >= 5 or len(entries) >= 12:
+            reason = "Rapid or repeated message spam"
+        elif message.attachments and len(message.attachments) >= 4:
+            reason = "Attachment flooding"
+        elif len(LINK.findall(text)) >= 3 or (INVITE.search(text) and not trusted):
+            reason = "Invite/link spam"
+        elif now < self.raid_until and (ping or LINK.search(text) or duplicates >= 2):
+            reason = "Suspicious message during active raid"
+        if reason is None:
+            return False
+        self.bot._automod_deletions.add(message.id)
+        if len(self.bot._automod_deletions) > 10000:
+            self.bot._automod_deletions.pop()
+        try:
+            await message.delete()
+        except discord.NotFound:
+            pass
+        except discord.HTTPException as exc:
+            self.bot._automod_deletions.discard(message.id)
+            log.warning("Raid message deletion failed: %s", exc)
+        if isinstance(author, discord.Member):
+            await self.contain(guild, author, reason)
+        else:
+            # Webhook authors cannot be timed out or banned as guild members.
+            await self.report("Raid Guard — webhook message", f"Deleted/attempted removal: {message.id}\nReason: {reason}")
+        return True

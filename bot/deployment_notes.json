@@ -1,15 +1,19 @@
 {
-  "title": "HelpDesk Service Separation",
-  "summary": "HelpDesk is dedicated to support and ticket operations; website release monitoring is owned by deltaptfs-bot.",
-  "added": [],
+  "title": "Maximum Raid Guard",
+  "summary": "Emergency raid protection for Delta Main; founder-reviewed bans.",
+  "added": [
+    "Native Discord AutoMod and server-wide anti-spam, role/mass ping, links, attachment and join-surge detection.",
+    "Private ban review DMs to both verified founders; approved bans purge up to 7 days of messages."
+  ],
   "changed": [
-    "Finalized HelpDesk release notices continue in channel 1539005101941850274.",
-    "Existing ticket behavior is unchanged: CheckMark reactions remain on the original DM; ticket-channel messages do **not** receive automatic checkmark reactions. Customer responses retain the Delta Support Reply format."
+    "Suspicious accounts are temporarily contained while awaiting a founder decision."
   ],
-  "removed": [
-    "Removed website deployment polling from HelpDesk."
-  ],
+  "removed": [],
   "history": [
+    {
+      "version": "3.0.6",
+      "summary": "HelpDesk is dedicated to support and ticket operations; website release monitoring is owned by deltaptfs-bot."
+    },
     {
       "version": "3.0.5",
       "summary": "Fixed HelpDesk release notification channel."
@@ -31,6 +35,6 @@
       "summary": "Ticket command sync and deployment notification reliability."
     }
   ],
-  "release_version": "3.0.6",
+  "release_version": "3.0.7",
   "announce_on_final_deployment": true
 }
