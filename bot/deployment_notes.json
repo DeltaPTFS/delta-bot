@@ -1,18 +1,20 @@
 {
-  "title": "Long-term Raid Defense",
-  "summary": "Corroborated raid and insider-risk monitoring with fewer false positives.",
+  "title": "Rapid 24-Hour Raid Containment",
+  "summary": "Immediate 24-hour timeouts and concurrent spam removal; native mention-spam timeout and rotating ping protection.",
   "added": [
-    "Single-message emoji, symbol, punctuation, repeated-character and phrase flood checks.",
-    "Coordinated copy/paste flood detection across members and channels.",
-    "Existing AutoMod spam and mention rules feed founder review without duplicate rule creation.",
-    "Founder alerts for dangerous permission grants, bot additions, security-rule changes and destructive administrative bursts."
+    "Native AutoMod mention rule blocks before delivery and imposes a 24-hour timeout when Discord allows.",
+    "Concurrent timeout and message deletion with short containment bridge and rotating mention detection.",
+    "Founder DMs and approval logs report the timeout outcome; webhook creators receive temporary containment when permitted."
   ],
   "changed": [
-    "Join waves elevate monitoring without punishing new members solely for joining.",
-    "Normal bot traffic, short replies and common announcements avoid unnecessarily aggressive new rate limits."
+    "Confirmed raid timeouts increased from one hour to 24 hours; permanent bans still require both founders."
   ],
   "removed": [],
   "history": [
+    {
+      "version": "3.0.11",
+      "summary": "Corroborated raid and insider-risk monitoring with fewer false positives."
+    },
     {
       "version": "3.0.10",
       "summary": "Webhook containment stays automatic, but creator bans and purges require both founders’ approvals."
@@ -54,6 +56,6 @@
       "summary": "Ticket command sync and deployment notification reliability."
     }
   ],
-  "release_version": "3.0.11",
+  "release_version": "3.0.12",
   "announce_on_final_deployment": true
 }

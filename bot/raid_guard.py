@@ -18,7 +18,7 @@ INVITE = re.compile(r"(?i)(?:discord(?:app)?\.com/invite/|discord\.gg/)")
 LINK = re.compile(r"(?i)https?://|www\.")
 RULE_PREFIX = "Delta Raid Guard — "
 WINDOW = 60
-TIMEOUT = timedelta(hours=1)
+TIMEOUT = timedelta(days=1)
 
 
 def normalized(content):
@@ -167,6 +167,9 @@ class RaidGuard:
         self.activity = {}
         self.audit_activity = {}
         self.native_activity = {}
+        self.containment = {}
+        self.quarantine = {}
+        self.direct_mentions = {}
         self.security_alerts = {}
         self.campaigns = {}
         self.webhook_seen = {}
@@ -215,6 +218,8 @@ class RaidGuard:
                     if existing_type is not None:
                         if existing_type.enabled:
                             self.native_ids.add(existing_type.id)
+                            if trigger.type == kinds.mention_spam:
+                                await self.native_day_timeout(guild, existing_type)
                             log.info("Raid Guard monitoring existing AutoMod rule %s", existing_type.name)
                         else:
                             log.warning("Existing AutoMod rule %s is disabled; runtime checks remain active", existing_type.name)
@@ -224,12 +229,16 @@ class RaidGuard:
                     if match:
                         self.native_ids.add(match.id)
                         if not match.enabled:
-                            await match.edit(enabled=True, reason="Enable Delta raid protection")
+                            match = await match.edit(enabled=True, reason="Enable Delta raid protection")
+                        if trigger.type == kinds.mention_spam:
+                            await self.native_day_timeout(guild, match)
                     else:
                         rule = await guild.create_automod_rule(name=name, event_type=discord.AutoModRuleEventType.message_send,
                                                              trigger=trigger, actions=actions, enabled=True,
                                                              reason="Delta maximum raid protection")
                         self.native_ids.add(rule.id)
+                        if trigger.type == kinds.mention_spam:
+                            await self.native_day_timeout(guild, rule)
                 except discord.HTTPException as exc:
                     log.warning("Native raid rule %s unavailable: %s", name, exc)
             log.info("Raid Guard native rules active: %s/3 (runtime checks also enabled)", len(self.native_ids))
@@ -262,17 +271,69 @@ class RaidGuard:
             view.stop()
         await self.report("Raid Guard — review requested", f"User: {suspect.id}\nReason: {reason}\nDMs delivered: {len(view.messages)}/{len(reviewers)}")
 
-    async def contain(self, guild, member, reason):
-        if not isinstance(member, discord.Member) or member.id == guild.owner_id or member.id in self.reviewers(guild):
+    async def native_day_timeout(self, guild, rule):
+        """Preserve existing rule settings and alerts, adding pre-delivery block and native timeout."""
+        if not guild.me.guild_permissions.moderate_members:
+            log.warning("Native 24-hour timeout unavailable without Moderate Members")
             return
+        types = discord.AutoModRuleActionType
+        actions = list(rule.actions)
+        block = next((a for a in actions if a.type == types.block_message), None)
+        old = next((a for a in actions if a.type == types.timeout), None)
+        if block is not None and old is not None and old.duration is not None and old.duration >= TIMEOUT:
+            return
+        actions = [a for a in actions if a.type != types.timeout]
+        if block is None:
+            actions.append(discord.AutoModRuleAction(custom_message="Delta Raid Guard blocked mention spam."))
+        actions.append(discord.AutoModRuleAction(duration=max(TIMEOUT, old.duration) if old and old.duration else TIMEOUT))
+        if len(actions) > 3:
+            log.warning("Native mention rule has no action slot; bot timeout fallback remains active")
+            return
+        try:
+            await rule.edit(actions=actions, reason="Delta Raid Guard: pre-send block and 24-hour mention raid timeout")
+            log.info("Raid Guard native mention timeout configured for at least 24 hours")
+        except discord.HTTPException as exc:
+            log.warning("Native mention timeout configuration failed: %s", exc)
+
+    async def apply_timeout(self, guild, member, reason):
+        """Stop a confirmed offender immediately, with bounded retries and truthful status."""
+        if not isinstance(member, discord.Member):
+            return "Timeout unavailable: member not found."
+        if member.id == guild.owner_id or member.id in self.reviewers(guild):
+            return "Timeout unavailable: protected leadership account."
+        now = time.monotonic()
+        self.quarantine[member.id] = now + 60
+        previous = self.containment.get(member.id)
+        if previous is not None and now - previous[0] < 10:
+            return previous[1]
+        self.containment[member.id] = (now, "24-hour timeout requested; confirmation pending.")
         me = guild.me
+        status = "Timeout unavailable: target hierarchy, Administrator, bot or missing permission."
         if me and me.guild_permissions.moderate_members and member.top_role < me.top_role and not member.guild_permissions.administrator and not member.bot:
             try:
-                if not member.is_timed_out() or member.timed_out_until < discord.utils.utcnow() + TIMEOUT:
+                existing = member.timed_out_until
+                if not member.is_timed_out() or existing is None or existing < discord.utils.utcnow() + TIMEOUT - timedelta(minutes=2):
                     await member.timeout(TIMEOUT, reason=f"Delta Raid Guard: {reason}")
+                status = "24-hour timeout active (or a longer existing timeout retained)."
             except discord.HTTPException as exc:
+                status = "24-hour timeout failed; Ownership must intervene."
                 log.warning("Raid timeout failed for %s: %s", member.id, exc)
-        await self.review(guild, member, reason)
+        self.containment[member.id] = (now, status)
+        return status
+
+    async def contain(self, guild, member, reason):
+        # Reserve review only after the first timeout attempt completes, not while a concurrent callback is pending.
+        if not isinstance(member, discord.Member):
+            return
+        if member.id == guild.owner_id or member.id in self.reviewers(guild):
+            await self.security_notice(guild, (member.id, "protected-raid"), "Raid Guard — privileged raid activity",
+                                       f"User: {member} ({member.id}) | {reason}\nProtected account; immediate manual intervention required.")
+            return
+        prior = self.containment.get(member.id)
+        if prior and time.monotonic()-prior[0] < 10 and "pending" in prior[1]:
+            return
+        status = await self.apply_timeout(guild, member, reason)
+        await self.review(guild, member, f"{reason}\nContainment: {status}")
 
     async def security_notice(self, guild, key, title, description):
         now = time.monotonic()
@@ -399,7 +460,14 @@ class RaidGuard:
                     suspect = self.bot.get_user(actor_id) or await self.bot.fetch_user(actor_id)
                 except discord.HTTPException:
                     suspect = discord.Object(id=actor_id)
-            await self.review(guild, suspect, details, case_key=f"webhook:{entry.id}")
+            member = guild.get_member(actor_id)
+            if member is None:
+                try:
+                    member = await guild.fetch_member(actor_id)
+                except discord.HTTPException:
+                    pass
+            status = await self.apply_timeout(guild, member, "Audit-confirmed unauthorized webhook creation")
+            await self.review(guild, suspect, f"{details}\nContainment: {status}", case_key=f"webhook:{entry.id}")
         else:
             await self.webhook_alert(guild, f"**Delta Main — Webhook violation**\nCreator not attributable; {details}. No automatic ban was issued.")
 
@@ -475,6 +543,9 @@ class RaidGuard:
             self.activity = {k: v for k, v in self.activity.items() if v and now - v[-1][0] < WINDOW}
             self.alerted = {k: v for k, v in self.alerted.items() if now - v < 600}
             self.campaigns = {k: v for k, v in self.campaigns.items() if v and now-v[-1][0] < 20}
+            self.quarantine = {k: v for k, v in self.quarantine.items() if v > now}
+            self.containment = {k: v for k, v in self.containment.items() if now-v[0] < 120}
+            self.direct_mentions = {k: v for k, v in self.direct_mentions.items() if v and now-v[-1][0] < 15}
         author = message.author
         text = normalized(message.content or "")
         ping = bool(MASS_PING.search(text) or message.mention_everyone or message.role_mentions)
@@ -489,6 +560,16 @@ class RaidGuard:
         permissions = getattr(author, "guild_permissions", None)
         trusted = bool(permissions and permissions.manage_guild)
         reason = content_flood(message.content)
+        if self.quarantine.get(author.id, 0) > now:
+            reason = reason or "Continued messaging after raid detection"
+        if message.mentions and not author.bot:
+            mentions = self.direct_mentions.setdefault(author.id, deque(maxlen=30))
+            while mentions and now-mentions[0][0] >= 15:
+                mentions.popleft()
+            # Distinct targets across separate messages detect rotating pings, without punishing one normal reply.
+            mentions.append((now, {u.id for u in message.mentions}))
+            if not trusted and len(mentions) >= 3 and len(set.union(*(row[1] for row in mentions))) >= 4:
+                reason = reason or "Rapid rotating user mentions"
         # Coordinated copy/paste floods across accounts; don't penalize short greetings or routine bot notices.
         if len(text) >= 100 and not author.bot:
             campaign = self.campaigns.setdefault(text, deque(maxlen=20))
@@ -513,19 +594,21 @@ class RaidGuard:
             reason = "Suspicious message during active raid"
         if reason is None:
             return False
-        self.bot._automod_deletions.add(message.id)
-        if len(self.bot._automod_deletions) > 10000:
-            self.bot._automod_deletions.pop()
-        try:
-            await message.delete()
-        except discord.NotFound:
-            pass
-        except discord.HTTPException as exc:
-            self.bot._automod_deletions.discard(message.id)
-            log.warning("Raid message deletion failed: %s", exc)
+        # Schedule the timeout first and delete concurrently; DM/log delivery never delays containment.
+        async def delete_now():
+            self.bot._automod_deletions.add(message.id)
+            if len(self.bot._automod_deletions) > 10000:
+                self.bot._automod_deletions.pop()
+            try:
+                await message.delete()
+            except discord.NotFound:
+                pass
+            except discord.HTTPException as exc:
+                self.bot._automod_deletions.discard(message.id)
+                log.warning("Raid message deletion failed: %s", exc)
         if isinstance(author, discord.Member):
-            await self.contain(guild, author, reason)
+            await asyncio.gather(self.contain(guild, author, reason), delete_now())
         else:
-            # Webhook authors cannot be timed out or banned as guild members.
+            await delete_now()
             await self.report("Raid Guard — webhook message", f"Deleted/attempted removal: {message.id}\nReason: {reason}")
         return True
