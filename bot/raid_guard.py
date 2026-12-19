@@ -27,12 +27,14 @@ def normalized(content):
 
 class RaidReview(discord.ui.View):
     """One shared decision, with a distinct affirmative vote from each founder."""
-    def __init__(self, guard, guild, suspect, reason, reviewers):
+    def __init__(self, guard, guild, suspect, reason, reviewers, case_key=None):
         super().__init__(timeout=86400)
         self.guard, self.guild, self.suspect = guard, guild, suspect
         self.reason, self.reviewers = reason, frozenset(reviewers)
         self.messages = []
         self.approvals = set()
+        self.approval_names = {}
+        self.case_key = suspect.id if case_key is None else case_key
         self.lock = asyncio.Lock()
         self.resolved = False
         self.status = None
@@ -64,7 +66,11 @@ class RaidReview(discord.ui.View):
                 if self.suspect.id == self.guild.owner_id or self.suspect.id in self.guard.reviewers(self.guild):
                     await interaction.followup.send("Protected leadership account; manual review required.")
                     return
+                first_vote = interaction.user.id not in self.approvals
                 self.approvals.add(interaction.user.id)
+                self.approval_names[interaction.user.id] = f"{interaction.user} ({interaction.user.id})"
+                if first_vote:
+                    await self.guard.report("Raid Guard — approval recorded", f"Case: {self.case_key}\nSuspect: {self.suspect.id}\nReason: {self.reason}\nApproved by: {self.approval_names[interaction.user.id]}\nVotes: {len(self.approvals)}/2")
                 count = len(self.approvals)
                 self.approve.label = f"Approved ({count}/2)"
                 if not FOUNDER_IDS.issubset(self.approvals):
@@ -88,10 +94,10 @@ class RaidReview(discord.ui.View):
                 child.disabled = True
             await self.sync_messages(result)
             await interaction.followup.send(result)
-            voters = ", ".join(str(uid) for uid in sorted(self.approvals)) or "None"
-            await self.guard.report("Raid review decision", f"User ID: {self.suspect.id}\nApprovals: {voters}\nFinal reviewer ID: {interaction.user.id}\n{result}")
-            if self.guard.pending.get(self.suspect.id) is self:
-                self.guard.pending.pop(self.suspect.id, None)
+            voters = ", ".join(self.approval_names[uid] for uid in sorted(self.approvals)) or "None"
+            await self.guard.report("Raid review decision", f"Case: {self.case_key}\nUser ID: {self.suspect.id}\nReason: {self.reason}\nApprovals: {voters}\nFinal reviewer: {interaction.user} ({interaction.user.id})\n{result}")
+            if self.guard.pending.get(self.case_key) is self:
+                self.guard.pending.pop(self.case_key, None)
             self.stop()
 
     @discord.ui.button(label="Approve (0/2)", style=discord.ButtonStyle.success)
@@ -107,8 +113,8 @@ class RaidReview(discord.ui.View):
             if self.resolved:
                 return
             self.resolved = True
-            if self.guard.pending.get(self.suspect.id) is self:
-                self.guard.pending.pop(self.suspect.id, None)
+            if self.guard.pending.get(self.case_key) is self:
+                self.guard.pending.pop(self.case_key, None)
             for child in self.children:
                 child.disabled = True
             await self.sync_messages(f"Review expired ({len(self.approvals)}/2). No ban was issued.")
@@ -135,6 +141,7 @@ class RaidGuard:
         return FOUNDER_IDS
 
     async def report(self, title, description):
+        log.info("%s: %s", title, description)
         await self.bot._send_server_log(title, description, color=0xC8102E)
 
     async def install_native(self, guild):
@@ -175,16 +182,18 @@ class RaidGuard:
                     log.warning("Native raid rule %s unavailable: %s", name, exc)
             log.info("Raid Guard native rules active: %s/3 (runtime checks also enabled)", len(self.native_ids))
 
-    async def review(self, guild, suspect, reason):
-        if suspect.id in self.pending or suspect.id in self.reviewers(guild):
+    async def review(self, guild, suspect, reason, *, case_key=None):
+        key = suspect.id if case_key is None else case_key
+        if key in self.pending or (case_key is None and suspect.id in self.reviewers(guild)):
             return
-        if time.monotonic() - self.alerted.get(suspect.id, -1e9) < 300:
-            return
-        self.alerted[suspect.id] = time.monotonic()
+        if case_key is None:
+            if time.monotonic() - self.alerted.get(suspect.id, -1e9) < 300:
+                return
+            self.alerted[suspect.id] = time.monotonic()
         reviewers = self.reviewers(guild)
-        view = RaidReview(self, guild, suspect, reason, reviewers)
-        self.pending[suspect.id] = view
-        embed = discord.Embed(title="Delta Raid Guard | Ban approval", color=0xC8102E,
+        view = RaidReview(self, guild, suspect, reason, reviewers, case_key=key)
+        self.pending[key] = view
+        embed = discord.Embed(title="Delta Main | Webhook violation" if case_key is not None else "Delta Raid Guard | Ban approval", color=0xC8102E,
                               description=f"Username: {discord.utils.escape_markdown(str(suspect))}\nUser ID: {suspect.id}\nReason: {reason}\nBoth Cookie and GRAH must approve before the bot bans and purges recent messages.")
         for uid in reviewers:
             try:
@@ -197,7 +206,7 @@ class RaidGuard:
             except discord.HTTPException as exc:
                 log.warning("Could not DM raid reviewer %s: %s", uid, exc)
         if not view.messages:
-            self.pending.pop(suspect.id, None)
+            self.pending.pop(key, None)
             view.stop()
         await self.report("Raid Guard — review requested", f"User: {suspect.id}\nReason: {reason}\nDMs delivered: {len(view.messages)}/{len(reviewers)}")
 
@@ -269,7 +278,7 @@ class RaidGuard:
             log.warning("Webhook audit fallback failed: %s", exc)
 
     async def on_webhook_create(self, entry):
-        """Zero tolerance: delete webhook, ban only its audit-confirmed creator."""
+        """Contain the prohibited webhook; request both founders’ approval before any ban."""
         guild = entry.guild
         if guild.id != self.guild_id or entry.action != discord.AuditLogAction.webhook_create:
             return
@@ -291,14 +300,6 @@ class RaidGuard:
                 removed = True  # Already deleted or successfully removed.
             except discord.HTTPException as exc:
                 log.warning("Webhook %s removal failed: %s", target_id, exc)
-        banned = False
-        if actor_id and actor_id not in {guild.owner_id, getattr(self.bot.user, "id", None)}:
-            try:
-                await guild.ban(discord.Object(id=actor_id), delete_message_seconds=604800,
-                                reason="Delta Raid Guard: unauthorized webhook creation (audit confirmed)")
-                banned = True
-            except discord.HTTPException as exc:
-                log.warning("Webhook creator %s ban failed: %s", actor_id, exc)
         # Webhook-authored messages aren't removed by banning the creator.
         # Delete recent matching messages in the source channel as well.
         if channel is not None and hasattr(channel, "history"):
@@ -313,7 +314,17 @@ class RaidGuard:
                             log.warning("Webhook message cleanup failed: %s", exc)
             except discord.HTTPException as exc:
                 log.warning("Webhook history unavailable: %s", exc)
-        await self.webhook_alert(guild, f"**Delta Main — Webhook violation**\nCreator: {actor_id or 'unknown'} | Webhook: {target_id or 'unknown'}\nWebhook removed: {removed} | Creator banned: {banned}\n{'Seven-day creator message purge requested.' if banned else 'Manual security review required; ban not completed.'}")
+        details = f"Unauthorized webhook creation (audit {entry.id}, webhook {target_id or 'unknown'}, removed: {removed})"
+        if actor_id:
+            suspect = entry.user
+            if suspect is None:
+                try:
+                    suspect = self.bot.get_user(actor_id) or await self.bot.fetch_user(actor_id)
+                except discord.HTTPException:
+                    suspect = discord.Object(id=actor_id)
+            await self.review(guild, suspect, details, case_key=f"webhook:{entry.id}")
+        else:
+            await self.webhook_alert(guild, f"**Delta Main — Webhook violation**\nCreator not attributable; {details}. No automatic ban was issued.")
 
     async def on_audit(self, entry):
         """Flag bursts of destructive admin changes; never undo legitimate changes blindly."""

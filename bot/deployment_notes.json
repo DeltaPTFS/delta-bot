@@ -1,14 +1,19 @@
 {
-  "title": "Zero-Tolerance Webhook Protection",
-  "summary": "Unauthorized webhook creation is an immediate ban and message purge exception to the dual-approval policy.",
+  "title": "Webhook Review and Approval Logging",
+  "summary": "Webhook containment stays automatic, but creator bans and purges require both founders’ approvals.",
   "added": [
-    "Audit-confirmed webhook creator auto-ban with seven-day creator message purge; prohibited webhook and its messages removed; both founders notified."
+    "Webhook incident DMs with synchronized approval counters to Cookie and GRAH.",
+    "Security logs identify each approval, decline and final decision by username and ID."
   ],
   "changed": [
-    "Normal raid bans still require two approvals. Discord interaction replies are not treated as user-created webhooks."
+    "Removed automatic webhook-creator bans; ordinary raid and webhook creator bans both require 2/2 approval."
   ],
   "removed": [],
   "history": [
+    {
+      "version": "3.0.9",
+      "summary": "Unauthorized webhook creation is an immediate ban and message purge exception to the dual-approval policy."
+    },
     {
       "version": "3.0.8",
       "summary": "Both Cookie and GRAH must independently approve a raid ban."
@@ -42,6 +47,6 @@
       "summary": "Ticket command sync and deployment notification reliability."
     }
   ],
-  "release_version": "3.0.9",
+  "release_version": "3.0.10",
   "announce_on_final_deployment": true
 }
