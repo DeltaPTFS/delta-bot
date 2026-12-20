@@ -1691,6 +1691,7 @@ def register_commands(tree: app_commands.CommandTree) -> None:
         "leadership",
         "close",
         "claim",
+        "purge",
         "unclaim",
         "reply",
         "connected",
@@ -1706,6 +1707,89 @@ def register_commands(tree: app_commands.CommandTree) -> None:
         "skymiles",
     ):
         tree.remove_command(command_name, type=discord.AppCommandType.chat_input)
+
+    @tree.command(name="purge", description="Delete messages in a channel without changing its permissions.")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_messages=True)
+    @app_commands.describe(
+        channel="The text channel to clear.",
+        amount="Number of recent messages to delete (default: 100).",
+        all_messages="Delete the entire existing message history, including pinned messages.",
+    )
+    async def purge(
+        interaction: discord.Interaction,
+        channel: discord.TextChannel,
+        amount: app_commands.Range[int, 1, 1000] | None = None,
+        all_messages: bool = False,
+    ) -> None:
+        guild = interaction.guild
+        member = interaction.user
+        if (
+            guild is None
+            or guild.id != GUILD_ID
+            or channel.guild.id != guild.id
+            or not isinstance(member, discord.Member)
+        ):
+            await interaction.response.send_message(
+                embed=error_embed("Use this command in the Delta main server."),
+                ephemeral=True,
+            )
+            return
+        permissions = channel.permissions_for(member)
+        if not (permissions.view_channel and permissions.read_message_history and permissions.manage_messages):
+            await interaction.response.send_message(
+                embed=error_embed("You need View Channel, Read Message History and Manage Messages in the selected channel."),
+                ephemeral=True,
+            )
+            return
+        bot_member = guild.me
+        if bot_member is None:
+            await interaction.response.send_message(embed=error_embed("Bot membership is unavailable."), ephemeral=True)
+            return
+        bot_permissions = channel.permissions_for(bot_member)
+        if not (bot_permissions.view_channel and bot_permissions.read_message_history and bot_permissions.manage_messages):
+            await interaction.response.send_message(
+                embed=error_embed("I need View Channel, Read Message History and Manage Messages in the selected channel."),
+                ephemeral=True,
+            )
+            return
+        if all_messages and amount is not None:
+            await interaction.response.send_message(
+                embed=error_embed("Choose either an amount or all_messages, not both."),
+                ephemeral=True,
+            )
+            return
+        active = interaction.client._active_purges
+        if channel.id in active:
+            await interaction.response.send_message(embed=error_embed("A purge is already running in that channel."), ephemeral=True)
+            return
+        active.add(channel.id)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.defer(ephemeral=True)
+            # Only message endpoints are used. The channel, its permission overwrites,
+            # category, topic and ID are never modified. Discord.py falls back to
+            # individual deletions for messages too old for bulk deletion.
+            deleted = await channel.purge(
+                limit=None if all_messages else (amount if amount is not None else 100),
+                before=interaction.created_at,
+                reason=f"/purge requested by {member} ({member.id})",
+            )
+            log.info("Purge completed: channel=%s moderator=%s count=%s", channel.id, member.id, len(deleted))
+            if not interaction.is_expired():
+                await interaction.followup.send(
+                    embed=success_embed(f"Deleted **{len(deleted)}** message(s) from {channel.mention}. Channel permissions remain unchanged."),
+                    ephemeral=True,
+                )
+        except discord.HTTPException as exc:
+            log.warning("Purge interrupted: channel=%s moderator=%s error=%s", channel.id, member.id, exc)
+            if not interaction.is_expired():
+                await interaction.followup.send(
+                    embed=error_embed("The purge could not finish. Some messages may already have been deleted. The channel and its permissions were not changed."),
+                    ephemeral=True,
+                )
+        finally:
+            active.discard(channel.id)
 
     @tree.command(name="claim", description="Claim the current support ticket.")
     @ticket_control_only()
@@ -2558,6 +2642,7 @@ class DeltaBot(commands.Bot):
             tree_cls=DeltaCommandTree,
         )
         self._rr_lock = asyncio.Lock()
+        self._active_purges: set[int] = set()
         self._automod_deletions: set[int] = set()
         self.raid_guard = RaidGuard(self, GUILD_ID)
         self._dm_prompted_users: set[int] = set()
