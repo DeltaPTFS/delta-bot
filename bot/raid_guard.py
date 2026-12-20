@@ -158,8 +158,11 @@ class RaidReview(discord.ui.View):
                 await interaction.followup.send("This case has already been decided.")
                 return
             if ban:
-                if self.suspect.id == self.guild.owner_id or self.suspect.id in self.guard.reviewers(self.guild):
-                    await interaction.followup.send("Protected leadership account; manual review required.")
+                if self.suspect.id == self.guild.owner_id:
+                    await interaction.followup.send("Discord does not allow bots to ban the server owner. Transfer ownership or resolve manually.")
+                    return
+                if self.suspect.id == getattr(self.guard.bot.user, "id", None):
+                    await interaction.followup.send("The bot cannot ban itself.")
                     return
                 approver = f"{interaction.user} ({interaction.user.id})"
                 try:
@@ -295,7 +298,7 @@ class RaidGuard:
 
     async def review(self, guild, suspect, reason, *, case_key=None, evidence=None):
         key = suspect.id if case_key is None else case_key
-        if key in self.pending or (case_key is None and suspect.id in self.reviewers(guild)):
+        if key in self.pending:
             return
         if case_key is None:
             if time.monotonic() - self.alerted.get(suspect.id, -1e9) < 300:
@@ -304,7 +307,7 @@ class RaidGuard:
         reviewers = self.reviewers(guild)
         view = RaidReview(self, guild, suspect, reason, reviewers, case_key=key, evidence=evidence)
         self.pending[key] = view
-        content = security_format(suspect.id, str(suspect), reason, evidence, status="Awaiting approval from Cookie or GRAH.", guild=guild)
+        content = security_format(suspect.id, str(suspect), reason, evidence, status=("Awaiting approval from Cookie or GRAH. Discord cannot ban the server owner." if suspect.id == guild.owner_id else "Awaiting approval from Cookie or GRAH."), guild=guild)
         for uid in reviewers:
             try:
                 user = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
@@ -349,7 +352,7 @@ class RaidGuard:
         if not isinstance(member, discord.Member):
             return "Timeout unavailable: member not found."
         if member.id == guild.owner_id or member.id in self.reviewers(guild):
-            return "Timeout unavailable: protected leadership account."
+            return "Automatic timeout skipped for leadership; ban review remains available."
         now = time.monotonic()
         self.quarantine[member.id] = now + 60
         previous = self.containment.get(member.id)
@@ -373,10 +376,6 @@ class RaidGuard:
     async def contain(self, guild, member, reason, evidence=None):
         # Reserve review only after the first timeout attempt completes, not while a concurrent callback is pending.
         if not isinstance(member, discord.Member):
-            return
-        if member.id == guild.owner_id or member.id in self.reviewers(guild):
-            await self.security_notice(guild, (member.id, "protected-raid"), "Raid Guard — privileged raid activity",
-                                       reason, actor=member, evidence=evidence, status="Protected leadership account — Raid Guard did not issue a timeout or ban. Review manually.")
             return
         prior = self.containment.get(member.id)
         if prior and time.monotonic()-prior[0] < 10 and "pending" in prior[1]:
@@ -548,8 +547,6 @@ class RaidGuard:
         if len(actions) == 4 or destructive == 2 and kind in {"channel_delete", "role_delete", "automod_rule_delete", "auto_moderation_rule_delete"}:
             await self.security_notice(entry.guild, (actor.id, "destructive"), "Raid Guard — destructive activity surge",
                                        f"Actor: {actor} ({actor.id}) | {len(actions)} destructive/moderation events in 60 seconds. No automatic role removal.", actor=actor)
-            if actor.id in self.reviewers(entry.guild) or actor.id == entry.guild.owner_id:
-                return
             try:
                 member = entry.guild.get_member(actor.id) or await entry.guild.fetch_member(actor.id)
             except discord.HTTPException:

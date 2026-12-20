@@ -1,17 +1,20 @@
 {
-  "title": "Single-Founder Security Approval",
-  "summary": "Either founder may approve a raid ban. Both review DMs lock after a successful decision.",
+  "title": "Ban Review for All Detected Accounts",
+  "summary": "High-confidence raid reviews now include founders and server leadership, with one-founder approval and Discord's mandatory hierarchy restrictions.",
   "added": [
-    "The final Approve button becomes disabled and reads Approved on both founder DMs.",
-    "Final decision logs identify the founder who approved the ban."
+    "Leadership raid alerts now show the same Yes/No ban review as other detected accounts."
   ],
   "changed": [
-    "Removed two-founder voting requirement; either verified founder can independently approve or decline.",
-    "Failed bans remain retryable and never show a successful approval.",
-    "Existing webhook, timeout, spam removal and AutoMod protections remain unchanged."
+    "Removed the founder exemption from ban review and approved ban execution.",
+    "Server owners cannot be banned by Discord; alerts explain that limitation.",
+    "Existing automatic-timeout exemptions and webhook policies were retained."
   ],
   "removed": [],
   "history": [
+    {
+      "version": "3.0.17",
+      "summary": "Single-founder approval and disabled final review buttons."
+    },
     {
       "version": "3.0.16",
       "summary": "Fixed security alert emoji compatibility."
@@ -77,6 +80,6 @@
       "summary": "Ticket command sync and deployment notification reliability."
     }
   ],
-  "release_version": "3.0.17",
+  "release_version": "3.0.18",
   "announce_on_final_deployment": true
 }
