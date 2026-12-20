@@ -1,15 +1,21 @@
 {
-  "title": "Main Security Alert Emoji Compatibility",
-  "summary": "Security alert icons resolve to Delta Main's available custom emoji, with working fallbacks instead of broken emoji names.",
+  "title": "Single-Founder Security Approval",
+  "summary": "Either founder may approve a raid ban. Both review DMs lock after a successful decision.",
   "added": [
-    "Server-aware emoji resolution for all security alert headers, action labels and approval results."
+    "The final Approve button becomes disabled and reads Approved on both founder DMs.",
+    "Final decision logs identify the founder who approved the ban."
   ],
   "changed": [
-    "Replaced inaccessible Crew emoji IDs in Main DMs.",
-    "Preserved all existing RAID containment, review, and divider behavior."
+    "Removed two-founder voting requirement; either verified founder can independently approve or decline.",
+    "Failed bans remain retryable and never show a successful approval.",
+    "Existing webhook, timeout, spam removal and AutoMod protections remain unchanged."
   ],
   "removed": [],
   "history": [
+    {
+      "version": "3.0.16",
+      "summary": "Fixed security alert emoji compatibility."
+    },
     {
       "version": "3.0.15",
       "summary": "Unified security alerts and restored finalized update announcements with Crew divider."
@@ -71,6 +77,6 @@
       "summary": "Ticket command sync and deployment notification reliability."
     }
   ],
-  "release_version": "3.0.16",
+  "release_version": "3.0.17",
   "announce_on_final_deployment": true
 }

@@ -1,4 +1,4 @@
-"""Delta raid protection: audit-confirmed webhooks are automatic bans; other bans require both founders."""
+"""Delta raid protection: audit-confirmed webhooks are automatic bans; ordinary bans require one verified founder."""
 from __future__ import annotations
 
 import asyncio
@@ -121,15 +121,14 @@ def security_format(user_id, username, reason, evidence=None, *, voting=True, st
             + f"\n\n-# {icon('WingPinLogo')} **Keep Climbing, Delta Air Lines.**")
 
 class RaidReview(discord.ui.View):
-    """One shared decision, with a distinct affirmative vote from each founder."""
+    """One shared decision: either verified founder can approve or decline."""
     def __init__(self, guard, guild, suspect, reason, reviewers, case_key=None, evidence=None):
         super().__init__(timeout=86400)
         self.guard, self.guild, self.suspect = guard, guild, suspect
         self.reason, self.reviewers = reason, frozenset(reviewers)
         self.evidence = evidence
         self.messages = []
-        self.approvals = set()
-        self.approval_names = {}
+        self.approved_by = None
         self.case_key = suspect.id if case_key is None else case_key
         self.lock = asyncio.Lock()
         self.resolved = False
@@ -162,41 +161,34 @@ class RaidReview(discord.ui.View):
                 if self.suspect.id == self.guild.owner_id or self.suspect.id in self.guard.reviewers(self.guild):
                     await interaction.followup.send("Protected leadership account; manual review required.")
                     return
-                first_vote = interaction.user.id not in self.approvals
-                self.approvals.add(interaction.user.id)
-                self.approval_names[interaction.user.id] = f"{interaction.user} ({interaction.user.id})"
-                if first_vote:
-                    await self.guard.report("Raid Guard — approval recorded", f"Case: {self.case_key}\nSuspect: {self.suspect.id}\nReason: {self.reason}\nApproved by: {self.approval_names[interaction.user.id]}\nVotes: {len(self.approvals)}/2")
-                count = len(self.approvals)
-                self.approve.label = f"Approved ({count}/2)"
-                if not FOUNDER_IDS.issubset(self.approvals):
-                    await self.sync_messages(f"Approved ({count}/2). Waiting for the other founder. No ban has been issued.")
-                    await interaction.followup.send(f"Your approval is recorded ({count}/2). Both founders must approve.")
-                    return
+                approver = f"{interaction.user} ({interaction.user.id})"
                 try:
                     await self.guild.ban(discord.Object(id=self.suspect.id), delete_message_seconds=604800,
-                                         reason="Delta Raid Guard: unanimously approved by both verified founders")
+                                         reason=f"Delta Raid Guard: approved by founder {interaction.user.id}")
                 except discord.HTTPException as exc:
                     log.warning("Raid ban failed: %s", exc)
-                    self.approve.label = "Approved (2/2) — Retry Ban"
-                    await self.sync_messages("Approved (2/2), but the ban failed. Check permissions and retry.")
+                    self.approve.label = "Retry Ban"
+                    await self.sync_messages("Ban failed. Check permissions and retry. No ban was confirmed.")
+                    await self.guard.report("Raid ban failed", f"Case: {self.case_key}\nUser ID: {self.suspect.id}\nRequested by: {approver}\n{exc}")
                     await interaction.followup.send("Ban failed. Check Ban Members permission and role hierarchy, then retry.")
                     return
+                self.approved_by = approver
+                self.approve.label = "Approved"
             self.resolved = True
-            result = f"{alert_icon(self.guild, 'CheckMark')} **User officially banned.** Approved (2/2); seven-day message purge requested." if ban else f"{alert_icon(self.guild, 'XMark')} **Request ignored.** Ban declined; protective timeout remains."
+            result = f"{alert_icon(self.guild, 'CheckMark')} **User officially banned.** Approved by {safe_alert_text(self.approved_by, 100)}; seven-day message purge requested." if ban else f"{alert_icon(self.guild, 'XMark')} **Request ignored.** Ban declined; protective timeout remains."
             if not ban:
                 self.decline.label = "Declined"
             for child in self.children:
                 child.disabled = True
             await self.sync_messages(result)
-            await interaction.followup.send(result)
-            voters = ", ".join(self.approval_names[uid] for uid in sorted(self.approvals)) or "None"
-            await self.guard.report("Raid review decision", f"Case: {self.case_key}\nUser ID: {self.suspect.id}\nReason: {self.reason}\nApprovals: {voters}\nFinal reviewer: {interaction.user} ({interaction.user.id})\n{result}")
+            voters = self.approved_by or "None"
+            await self.guard.report("Raid review decision", f"Case: {self.case_key}\nUser ID: {self.suspect.id}\nReason: {self.reason}\nApproved by: {voters}\nFinal reviewer: {interaction.user} ({interaction.user.id})\n{result}")
             if self.guard.pending.get(self.case_key) is self:
                 self.guard.pending.pop(self.case_key, None)
             self.stop()
+            await interaction.followup.send(result)
 
-    @discord.ui.button(label="Yes — Approve (0/2)", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="Yes — Approve", style=discord.ButtonStyle.success)
     async def approve(self, interaction, button):
         await self.decide(interaction, True)
 
@@ -213,7 +205,7 @@ class RaidReview(discord.ui.View):
                 self.guard.pending.pop(self.case_key, None)
             for child in self.children:
                 child.disabled = True
-            await self.sync_messages(f"Review expired ({len(self.approvals)}/2). No ban was issued.")
+            await self.sync_messages("Review expired. No ban was issued.")
 
 
 class RaidGuard:
@@ -312,7 +304,7 @@ class RaidGuard:
         reviewers = self.reviewers(guild)
         view = RaidReview(self, guild, suspect, reason, reviewers, case_key=key, evidence=evidence)
         self.pending[key] = view
-        content = security_format(suspect.id, str(suspect), reason, evidence, status="Awaiting Cookie and GRAH (0/2).", guild=guild)
+        content = security_format(suspect.id, str(suspect), reason, evidence, status="Awaiting approval from Cookie or GRAH.", guild=guild)
         for uid in reviewers:
             try:
                 user = self.bot.get_user(uid) or await self.bot.fetch_user(uid)
