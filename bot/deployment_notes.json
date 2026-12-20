@@ -1,17 +1,19 @@
 {
-  "title": "Security Alert and Release Message Formatting",
-  "summary": "Branded security notices for protected accounts, safe message excerpts, server identification, and the Delta Crew white divider.",
+  "title": "Main Security Alert Emoji Compatibility",
+  "summary": "Security alert icons resolve to Delta Main's available custom emoji, with working fallbacks instead of broken emoji names.",
   "added": [
-    "All security alert DMs now use the Delta security format and white divider, including privileged-account alerts.",
-    "Protected-account notices identify the server and quote suspicious messages without notifying mentioned users.",
-    "The same white divider is attached to finalized release announcements and founder confirmations."
+    "Server-aware emoji resolution for all security alert headers, action labels and approval results."
   ],
   "changed": [
-    "Fixed the stale finalized-release marker so update confirmations resume.",
-    "Preserved automatic webhook bans, 24-hour timeouts, native mention blocking, batched spam removal, and two-founder approval for ordinary bans."
+    "Replaced inaccessible Crew emoji IDs in Main DMs.",
+    "Preserved all existing RAID containment, review, and divider behavior."
   ],
   "removed": [],
   "history": [
+    {
+      "version": "3.0.15",
+      "summary": "Unified security alerts and restored finalized update announcements with Crew divider."
+    },
     {
       "version": "3.0.14",
       "summary": "Branded security alerts and automatic audit-confirmed webhook bans."
@@ -69,6 +71,6 @@
       "summary": "Ticket command sync and deployment notification reliability."
     }
   ],
-  "release_version": "3.0.15",
+  "release_version": "3.0.16",
   "announce_on_final_deployment": true
 }

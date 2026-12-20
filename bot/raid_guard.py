@@ -76,15 +76,49 @@ def divider_file():
     return discord.File(Path(__file__).with_name('crew-divider.png'), filename='crew-divider.png')
 
 
+# Resolve the Delta Main guild's own usable emoji at send time, never Crew IDs.
+ALERT_EMOJIS = {
+    "Warning": (("Warning", "DeltaWarning"), "⚠️"),
+    "Blank": (("Blank",), ""),
+    "DownwardShift": (("DownwardShift", "Connection"), "↳"),
+    "Tracking": (("Tracking", "BArrow", "Support"), "🔎"),
+    "Checklist": (("Checklist", "Documents", "Support"), "📋"),
+    "Nametag": (("Nametag", "Identification", "BArrow"), "👤"),
+    "PersonalScreen": (("PersonalScreen", "Support", "BArrow"), "🖥️"),
+    "AgentAssist": (("AgentAssist", "Support"), "❔"),
+    "CheckMark": (("CheckMark", "DeltaCheckMark", "DeltaCheck"), "✅"),
+    "XMark": (("XMark", "DeltaX", "DeltaXMark", "CrossMark", "Cross"), "❌"),
+    "WingPinLogo": (("WingPinLogo", "DeltaLogo"), "✈️"),
+}
+
+
+def alert_icon(guild, key):
+    names, fallback = ALERT_EMOJIS[key]
+    available = {emoji.name.casefold(): emoji for emoji in getattr(guild, "emojis", ())
+                 if getattr(emoji, "available", True) and emoji.is_usable()}
+    for name in names:
+        if emoji := available.get(name.casefold()):
+            return str(emoji)
+    return fallback
+
+
 def security_format(user_id, username, reason, evidence=None, *, voting=True, status=None, guild=None):
+    icon = lambda key: alert_icon(guild, key)
     identity = f"<@{user_id}>, {safe_alert_text(username, 100)} ({user_id})" if user_id else "Unknown (audit attribution unavailable)"
     server = f"\n> **Server -** {safe_alert_text(getattr(guild, 'name', guild.id), 100)} ({guild.id})" if guild else ""
     action = safe_alert_text(reason, 380)
     if evidence:
         action += f'\n> **Message:** "{safe_alert_text(evidence, 500)}"'
-    return ("## <:Warning:1558321539491823627> SECURITY ALERT\n-# <:Blank:1539450419158323220> <:DownwardShift:1539450554684801044> 1021 N Outer Loop Rd, East Point, GA, 30344.\n\n> <:Tracking:1558321564137558156> **A new security alert needs your attention!** Review **all details below!**\n\n> <:Checklist:1558321861278965860> **Details**\n\n" + "> <:Nametag:1558320897696473209> **User -** " + identity + server + "\n" + "> <:PersonalScreen:1539450039330414703> **Action Done -** " + action
-            + ("\n\n## <:AgentAssist:1558321831868366919> Would you like to ban them?\n\n> <:CheckMark:1558321790827372544> **Yes.**\n> <:XMark:1558321808589987890> **No.**" if voting else "") + ("\n\n" + status if status else "") + "\n\n-# <:WingPinLogo:1539450205471252524> **Keep Climbing, Delta Air Lines.**")
-
+    return (f"## {icon('Warning')} SECURITY ALERT\n"
+            f"-# {icon('Blank')} {icon('DownwardShift')} 1021 N Outer Loop Rd, East Point, GA, 30344.\n\n"
+            f"> {icon('Tracking')} **A new security alert needs your attention!** Review **all details below!**\n\n"
+            f"> {icon('Checklist')} **Details**\n\n"
+            f"> {icon('Nametag')} **User -** {identity}{server}\n"
+            f"> {icon('PersonalScreen')} **Action Done -** {action}"
+            + (f"\n\n## {icon('AgentAssist')} Would you like to ban them?\n\n"
+               f"> {icon('CheckMark')} **Yes.**\n> {icon('XMark')} **No.**" if voting else "")
+            + ("\n\n" + status if status else "")
+            + f"\n\n-# {icon('WingPinLogo')} **Keep Climbing, Delta Air Lines.**")
 
 class RaidReview(discord.ui.View):
     """One shared decision, with a distinct affirmative vote from each founder."""
@@ -149,7 +183,7 @@ class RaidReview(discord.ui.View):
                     await interaction.followup.send("Ban failed. Check Ban Members permission and role hierarchy, then retry.")
                     return
             self.resolved = True
-            result = "<:CheckMark:1558321790827372544> **User officially banned.** Approved (2/2); seven-day message purge requested." if ban else "<:XMark:1558321808589987890> **Request ignored.** Ban declined; protective timeout remains."
+            result = f"{alert_icon(self.guild, 'CheckMark')} **User officially banned.** Approved (2/2); seven-day message purge requested." if ban else f"{alert_icon(self.guild, 'XMark')} **Request ignored.** Ban declined; protective timeout remains."
             if not ban:
                 self.decline.label = "Declined"
             for child in self.children:
@@ -217,6 +251,7 @@ class RaidGuard:
     async def install_native(self, guild):
         if guild.id != self.guild_id:
             return
+        log.info("Raid Guard alert icons: %s", ", ".join(f"{key}={alert_icon(guild, key)}" for key in ALERT_EMOJIS))
         async with self.native_lock:
             if not guild.me or not guild.me.guild_permissions.manage_guild:
                 log.warning("Raid Guard native protection needs Manage Server")
@@ -457,7 +492,7 @@ class RaidGuard:
             try:
                 await guild.ban(discord.Object(id=actor_id), delete_message_seconds=604800,
                                 reason="Delta Raid Guard: audit-confirmed prohibited webhook creation")
-                return "<:CheckMark:1558321790827372544> **User officially banned.** Automatic ban; seven-day message purge requested."
+                return f"{alert_icon(guild, 'CheckMark')} **User officially banned.** Automatic ban; seven-day message purge requested."
             except discord.HTTPException as exc:
                 log.warning("Automatic webhook ban failed for %s: %s", actor_id, exc)
                 return "Automatic ban failed; check Ban Members and role hierarchy. Immediate manual intervention required."
