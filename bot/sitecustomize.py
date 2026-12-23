@@ -18,7 +18,7 @@ RAY_C_MENTION = "<@874702650845843466>"
 
 BASE_SUPPORT_INSTRUCTIONS = (
     "1. **Claim the ticket** before handling the request.\n"
-    "2. Use **`/reply`** to respond to the customer through the ticket.\n"
+    "2. Use **`/reply send`** to respond to the customer through the ticket.\n"
     "3. Analyze the customer's request carefully and use the correct command or action."
 )
 
