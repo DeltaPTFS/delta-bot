@@ -787,15 +787,14 @@ async def deliver_support_reply(
     client: discord.Client,
     owner_id: str,
     content: discord.Embed,
-) -> bool:
-    """Deliver the anonymous branded reply embed to the ticket customer."""
+) -> discord.Message | None:
+    """Deliver the anonymous branded reply and return its message for reply management."""
     try:
         user = client.get_user(int(owner_id)) or await client.fetch_user(int(owner_id))
-        await user.send(embed=content, allowed_mentions=discord.AllowedMentions.none())
-        return True
+        return await user.send(embed=content, allowed_mentions=discord.AllowedMentions.none())
     except (discord.Forbidden, discord.NotFound, discord.HTTPException) as exc:
         log.warning("Could not relay support message to %s: %s", owner_id, exc)
-        return False
+        return None
 
 
 async def open_dm_ticket(
@@ -843,7 +842,7 @@ async def open_dm_ticket(
     embed.add_field(name="Department", value=cfg["label"], inline=True)
     instructions = [
         "1. **Claim the ticket** before handling the request.",
-        "2. Use **`/reply`** to respond to the customer through the ticket.",
+        "2. Use **`/reply send`** to respond to the customer through the ticket.",
         "3. Analyze the customer's request carefully and use the correct command or action.",
     ]
     if category_key == "general_inquiries":
@@ -2089,8 +2088,9 @@ def register_commands(tree: app_commands.CommandTree) -> None:
             ephemeral=True,
         )
 
-    # /reply
-    @tree.command(name="reply", description="Send a reply to the ticket customer's DMs.")
+    # /reply send and /reply delete
+    reply_group = app_commands.Group(name="reply", description="Send or delete your ticket replies.")
+    @reply_group.command(name="send", description="Send a reply to the ticket customer's DMs.")
     @staff_only()
     @app_commands.describe(message="The message to send to the customer.")
     async def reply(
@@ -2102,7 +2102,7 @@ def register_commands(tree: app_commands.CommandTree) -> None:
         x_emoji = delta_status_emoji(interaction.guild, success=False)
         if not isinstance(channel, discord.TextChannel) or not isinstance(member, discord.Member):
             await interaction.response.send_message(
-                f"{x_emoji} Use `/reply` inside a ticket channel.",
+                f"{x_emoji} Use `/reply send` inside a ticket channel.",
                 ephemeral=True,
             )
             return
@@ -2142,7 +2142,7 @@ def register_commands(tree: app_commands.CommandTree) -> None:
         ):
             await interaction.response.send_message(
                 f"{x_emoji} Claim this ticket or ask the claimant to add you with "
-                "`/ticket control` before using `/reply`.",
+                "`/ticket control` before using `/reply send`.",
                 ephemeral=True,
             )
             return
@@ -2156,7 +2156,8 @@ def register_commands(tree: app_commands.CommandTree) -> None:
         await interaction.response.defer(ephemeral=True)
         interaction.client.processed_reply_interactions.add(interaction.id)
         customer_embed = anonymous_support_reply_embed(message, interaction.created_at)
-        if not await deliver_support_reply(interaction.client, owner_id, customer_embed):
+        dm_message = await deliver_support_reply(interaction.client, owner_id, customer_embed)
+        if dm_message is None:
             interaction.client.processed_reply_interactions.discard(interaction.id)
             await interaction.followup.send(
                 f"{x_emoji} The reply could not be delivered to the customer's DMs.",
@@ -2167,8 +2168,32 @@ def register_commands(tree: app_commands.CommandTree) -> None:
         staff_embed = attributed_staff_reply_embed(
             message, owner_id, member, interaction.created_at
         )
-        await fresh_channel.send(embed=staff_embed)
+        import runtime_ticket_controls
+        record = {
+            "author_id": member.id,
+            "owner_id": owner_id,
+            "dm_channel_id": dm_message.channel.id,
+            "dm_message_id": dm_message.id,
+            "channel_id": fresh_channel.id,
+            "content": message,
+            "deleted": False,
+        }
+        runtime_ticket_controls.add_reply_reference(staff_embed, record)
+        staff_message = await fresh_channel.send(embed=staff_embed, allowed_mentions=discord.AllowedMentions.none())
+        record["staff_message_id"] = staff_message.id
+        runtime_ticket_controls.remember_reply(interaction.client, record)
         await interaction.delete_original_response()
+
+    @reply_group.command(name="delete", description="Choose and delete one of your own replies in this ticket.")
+    @staff_only()
+    async def reply_delete(interaction: discord.Interaction) -> None:
+        import runtime_ticket_controls
+        if interaction.guild_id != GUILD_ID or not isinstance(interaction.channel, discord.TextChannel) or not is_ticket_channel(interaction.channel):
+            await interaction.response.send_message(embed=error_embed("Use `/reply delete` inside a customer ticket channel."), ephemeral=True)
+            return
+        await runtime_ticket_controls.open_reply_delete(interaction)
+
+    tree.add_command(reply_group)
 
     # /format — all prewritten customer notices in one command
     format_choices = [
@@ -2343,7 +2368,7 @@ def register_commands(tree: app_commands.CommandTree) -> None:
             member, view_channel=True, send_messages=True, read_message_history=True
         )
         await channel.send(f"{interaction.user.mention} added support member {member.mention}.")
-        return f"Added {member.mention}. They can now use `/reply` in this ticket."
+        return f"Added {member.mention}. They can now use `/reply send` in this ticket."
 
     async def remove_ticket_support(
         interaction: discord.Interaction,
