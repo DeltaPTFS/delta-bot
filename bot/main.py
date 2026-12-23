@@ -206,10 +206,11 @@ def ticket_closed_dm(ticket_name: str) -> discord.Embed:
     return embed
 
 
-def ticket_closed_channel() -> discord.Embed:
+def ticket_closed_channel(delay_seconds: int = TICKET_CLOSE_DELAY) -> discord.Embed:
+    countdown = f"in **{delay_seconds} seconds**" if delay_seconds else "now"
     embed = _base_embed(
         title=f"{CHECKMARK_EMOJI}  Ticket Closing",
-        description=f"This ticket has been marked as **closed** and will be deleted in **{TICKET_CLOSE_DELAY} seconds**.\n\nThank you for contacting Delta Air Lines Support.",
+        description=f"This ticket has been marked as **closed** and will be deleted {countdown}.\n\nThank you for contacting Delta Air Lines Support.",
     )
     _set_brand_image(embed, DIVIDER_URL)
     return embed
@@ -1027,6 +1028,166 @@ async def _finalize_ticket(
 # MODALS
 # ════════════════════════════════════════════════════════════════════════════════
 
+TICKET_SCHEDULE_MARKER = "DELTA_SCHEDULED_CLOSE:"
+
+
+def parse_close_duration(value: str) -> int:
+    """Parse a duration like 30s, 10m, 2h, 1d; bare numbers are minutes."""
+    match = re.fullmatch(r"\s*(\d{1,7})\s*([smhd]?)\s*", value.casefold())
+    if not match:
+        raise ValueError("Enter a duration such as 30s, 10m, 2h or 1d.")
+    seconds = int(match.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400, "": 60}[match.group(2)]
+    if not 5 <= seconds <= 7 * 86400:
+        raise ValueError("Duration must be between 5 seconds and 7 days.")
+    return seconds
+
+
+def pack_ticket_close(deadline: int, closer_id: int, reason: str) -> str:
+    payload = __import__("json").dumps([deadline, closer_id, reason], ensure_ascii=False).encode("utf-8")
+    return __import__("base64").urlsafe_b64encode(payload).decode("ascii")
+
+
+def unpack_ticket_close(marker: str) -> tuple[int, int, str]:
+    deadline, closer_id, reason = __import__("json").loads(__import__("base64").urlsafe_b64decode(marker))
+    if type(deadline) is not int or type(closer_id) is not int or not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
+        raise ValueError("Invalid scheduled closure record")
+    return deadline, closer_id, reason
+
+
+async def execute_ticket_close(bot, channel, closer, reason: str, *, interaction=None, private_response=True, delay_seconds=TICKET_CLOSE_DELAY, scheduled=False) -> None:
+    """Use the same rating, transcript and deletion flow for immediate and scheduled closes."""
+    if channel.id in bot._active_ticket_closes or (not scheduled and (channel.id in bot._scheduled_ticket_closes or channel.id in bot._scheduling_ticket_closes or get_topic_value(channel.topic or "", TICKET_SCHEDULE_MARKER))):
+        if interaction is not None:
+            await interaction.response.send_message(embed=error_embed("This ticket already has a closure in progress or scheduled."), ephemeral=True)
+        return
+    bot._active_ticket_closes.add(channel.id)
+    try:
+        if interaction is not None and not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=private_response)
+        owner_id = get_ticket_owner_id(channel)
+        owner = channel.guild.get_member(owner_id) if owner_id is not None else None
+        if owner is None and owner_id is not None:
+            try:
+                owner = await bot.fetch_user(owner_id)
+            except discord.HTTPException:
+                pass
+        close_deadline = time.monotonic() + delay_seconds
+        view = RatingView(owner_id=owner_id)
+        dm_sent = False
+        if owner is not None:
+            rating_embed = _base_embed(
+                title=f"{WING_PIN_EMOJI}  Rate Your Support Experience",
+                description=(
+                    f"Your support ticket **#{channel.name}** has been closed.\n\n"
+                    f"**Reason:** {reason}\n\n"
+                    "Please select a rating below. The buttons remain available for "
+                    "**15 days**. If you need more help, you can open a new ticket.\n\n"
+                    "*Thank you for contacting Delta Air Lines Support.*"
+                ),
+            )
+            _set_brand_image(rating_embed, DIVIDER_URL)
+            try:
+                view.message = await owner.send(embed=rating_embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+                dm_sent = True
+            except discord.HTTPException as exc:
+                log.warning("Ticket closure rating DM unavailable: %s", exc)
+        try:
+            await channel.send(embed=ticket_closed_channel(delay_seconds), allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as exc:
+            log.warning("Could not send ticket closing notice: %s", exc)
+        if interaction is not None:
+            try:
+                await interaction.followup.send(
+                    embed=success_embed(
+                        f"Ticket will close in {delay_seconds} seconds." + (" A rating request was sent by DM." if dm_sent else "")
+                    ),
+                    ephemeral=private_response,
+                )
+            except discord.HTTPException:
+                pass
+        await asyncio.sleep(max(0, close_deadline - time.monotonic()))
+        view.archive_message = await _finalize_ticket(channel, closer, reason, rating=view.rating, transcript_record=view.archive_transcript)
+    finally:
+        bot._active_ticket_closes.discard(channel.id)
+
+
+def start_scheduled_ticket_close(bot, channel: discord.TextChannel, marker: str) -> None:
+    if channel.id in bot._scheduled_ticket_closes:
+        return
+    try:
+        deadline, closer_id, reason = unpack_ticket_close(marker)
+    except (ValueError, TypeError, UnicodeError, __import__("binascii").Error) as exc:
+        log.warning("Ignoring invalid close schedule in ticket %s: %s", channel.id, exc)
+        return
+
+    async def run() -> None:
+        try:
+            await asyncio.sleep(max(0, deadline - time.time()))
+            fresh = await channel.guild.fetch_channel(channel.id)
+            if not isinstance(fresh, discord.TextChannel) or not is_ticket_channel(fresh) or get_topic_value(fresh.topic or "", TICKET_SCHEDULE_MARKER) != marker:
+                return
+            closer = fresh.guild.get_member(closer_id)
+            if closer is None:
+                try:
+                    closer = await bot.fetch_user(closer_id)
+                except discord.HTTPException:
+                    # Preserve the original executor's identity even if they left Discord.
+                    class FormerCloser:
+                        id = closer_id
+                        mention = f"<@{closer_id}>"
+                        def __str__(self):
+                            return f"Former staff ({self.id})"
+                    closer = FormerCloser()
+            await execute_ticket_close(bot, fresh, closer, reason, scheduled=True, delay_seconds=0)
+        except discord.NotFound:
+            pass
+        except (discord.HTTPException, aiohttp.ClientError, OSError) as exc:
+            log.warning("Scheduled ticket closure failed for %s; saved schedule can be retried on reconnect: %s", channel.id, exc)
+        finally:
+            bot._scheduled_ticket_closes.pop(channel.id, None)
+
+    bot._scheduled_ticket_closes[channel.id] = asyncio.create_task(run())
+
+
+async def schedule_ticket_close(interaction: discord.Interaction, channel: discord.TextChannel, closer: discord.Member, reason: str, seconds: int) -> None:
+    bot = interaction.client
+    if channel.id in bot._active_ticket_closes or channel.id in bot._scheduled_ticket_closes or channel.id in bot._scheduling_ticket_closes:
+        await interaction.response.send_message(embed=error_embed("This ticket already has a closure in progress or scheduled."), ephemeral=True)
+        return
+    bot._scheduling_ticket_closes.add(channel.id)
+    try:
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
+        fresh = await channel.guild.fetch_channel(channel.id)
+        if not isinstance(fresh, discord.TextChannel) or not is_ticket_channel(fresh):
+            await interaction.followup.send(embed=error_embed("This is no longer an active ticket."), ephemeral=True)
+            return
+        if get_topic_value(fresh.topic or "", TICKET_SCHEDULE_MARKER):
+            await interaction.followup.send(embed=error_embed("This ticket already has a scheduled closure."), ephemeral=True)
+            return
+        deadline = int(time.time()) + seconds
+        marker = pack_ticket_close(deadline, closer.id, reason)
+        topic = set_topic_value(fresh.topic or "", TICKET_SCHEDULE_MARKER, marker)
+        if len(topic) > 1024:
+            await interaction.followup.send(embed=error_embed("The reason and ticket metadata are too long. Please use a shorter reason."), ephemeral=True)
+            return
+        updated = await fresh.edit(topic=topic, reason=f"Ticket closure scheduled by {closer}")
+        start_scheduled_ticket_close(bot, updated, marker)
+        notice = f"This ticket is scheduled to close <t:{deadline}:R> (<t:{deadline}:F>).\n**Reason:** {reason}"
+        try:
+            await updated.send(embed=_base_embed(title="Ticket Closure Scheduled", description=notice), allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException as exc:
+            log.warning("Scheduled closure notice could not be posted: %s", exc)
+        owner_id = get_ticket_owner_id(updated)
+        await notify_ticket_owner(bot, str(owner_id) if owner_id is not None else None, "Ticket Closure Scheduled", notice)
+        await interaction.followup.send(embed=success_embed(f"Ticket closure scheduled for <t:{deadline}:F>."), ephemeral=True)
+    except discord.HTTPException as exc:
+        log.warning("Could not schedule ticket closure: %s", exc)
+        await interaction.followup.send(embed=error_embed("Could not complete the scheduling request. Check the ticket before retrying."), ephemeral=True)
+    finally:
+        bot._scheduling_ticket_closes.discard(channel.id)
+
+
 class CloseReasonModal(discord.ui.Modal, title="Close Ticket — Delta Air Lines"):
     reason = discord.ui.TextInput(
         label="Reason for closing",
@@ -1036,77 +1197,18 @@ class CloseReasonModal(discord.ui.Modal, title="Close Ticket — Delta Air Lines
         required=True,
     )
 
-    def __init__(
-        self,
-        channel: discord.TextChannel,
-        closer: discord.Member,
-        *,
-        private_response: bool,
-    ) -> None:
+    def __init__(self, channel: discord.TextChannel, closer: discord.Member, *, private_response: bool = True) -> None:
         super().__init__()
         self._channel = channel
-        self._closer  = closer
+        self._closer = closer
         self._private_response = private_response
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        # Acknowledge the modal immediately
-        await interaction.response.defer(ephemeral=self._private_response)
-
-        # Find the ticket owner from the channel topic
-        owner_id = get_ticket_owner_id(self._channel)
-        owner = self._channel.guild.get_member(owner_id) if owner_id is not None else None
-
-        close_deadline = time.monotonic() + TICKET_CLOSE_DELAY
-        view = RatingView(
-            owner_id=owner.id if owner is not None else None,
-        )
-
-        # Send rating prompt to the owner's DMs
-        dm_sent = False
-        if owner is not None:
-            rating_embed = _base_embed(
-                title=f"{WING_PIN_EMOJI}  Rate Your Support Experience",
-                description=(
-                    f"Your support ticket **#{self._channel.name}** has been closed.\n\n"
-                    f"**Reason:** {self.reason.value}\n\n"
-                    "Please select a rating below. The buttons remain available for "
-                    "**15 days**. If you need more help, you can open a new ticket.\n\n"
-                    "*Thank you for contacting Delta Air Lines Support.*"
-                ),
-            )
-            _set_brand_image(rating_embed, DIVIDER_URL)
-            try:
-                view.message = await owner.send(embed=rating_embed, view=view)
-                dm_sent = True
-            except discord.Forbidden:
-                pass
-
-        # Always show the same countdown in the ticket, even when the owner
-        # cannot receive the optional rating request.
-        await self._channel.send(embed=ticket_closed_channel())
-
-        if dm_sent:
-            await interaction.followup.send(
-                embed=success_embed(f"A rating request was sent by DM. The ticket will close in {TICKET_CLOSE_DELAY} seconds."),
-                ephemeral=self._private_response,
-            )
-        else:
-            # DMs disabled — finalize immediately without rating
-            await interaction.followup.send(
-                embed=success_embed("Closing in progress — please wait."),
-                ephemeral=self._private_response,
-            )
-        # Closing the channel and expiring the DM rating are independent: the
-        # channel still closes after five seconds, while the one DM remains.
-        await asyncio.sleep(max(0, close_deadline - time.monotonic()))
-        view.archive_message = await _finalize_ticket(
-            self._channel,
-            self._closer,
-            self.reason.value,
-            rating=view.rating,
-            transcript_record=view.archive_transcript,
-        )
-
+        reason = self.reason.value.strip()
+        if not reason:
+            await interaction.response.send_message(embed=error_embed("A reason is required to close the ticket."), ephemeral=True)
+            return
+        await execute_ticket_close(interaction.client, self._channel, self._closer, reason, interaction=interaction, private_response=self._private_response)
 
 # ════════════════════════════════════════════════════════════════════════════════
 # RATING VIEW
@@ -1692,6 +1794,7 @@ def register_commands(tree: app_commands.CommandTree) -> None:
         "close",
         "claim",
         "purge",
+        "newsletter",
         "unclaim",
         "reply",
         "connected",
@@ -1801,24 +1904,40 @@ def register_commands(tree: app_commands.CommandTree) -> None:
     async def unclaim(interaction: discord.Interaction) -> None:
         await sitecustomize._run_claim_action(interaction, unclaim=True, source="/unclaim")
 
-    @tree.command(name="close", description="Close the current support ticket.")
+    @tree.command(name="close", description="Close the current ticket now or after a specified duration.")
     @ticket_control_only()
-    async def close(interaction: discord.Interaction) -> None:
+    @app_commands.describe(reason="Required reason for closing the ticket.", time="True to schedule closure; false to close now.", duration="Required when time is true (e.g. 30s, 10m, 2h, 1d).")
+    async def close(
+        interaction: discord.Interaction,
+        reason: app_commands.Range[str, 1, 500],
+        time: bool = False,
+        duration: str | None = None,
+    ) -> None:
         channel = interaction.channel
         member = interaction.user
         if (
             not isinstance(channel, discord.TextChannel)
             or not isinstance(member, discord.Member)
             or not is_ticket_channel(channel)
+            or interaction.guild_id != GUILD_ID
         ):
-            await interaction.response.send_message(
-                embed=error_embed("Use `/close` inside a customer ticket channel."),
-                ephemeral=True,
-            )
+            await interaction.response.send_message(embed=error_embed("Use `/close` inside a customer ticket channel."), ephemeral=True)
             return
-        await interaction.response.send_modal(
-            CloseReasonModal(channel, member, private_response=True)
-        )
+        reason = reason.strip()
+        if not reason:
+            await interaction.response.send_message(embed=error_embed("A closure reason is required."), ephemeral=True)
+            return
+        if time:
+            try:
+                seconds = parse_close_duration(duration or "")
+            except ValueError as exc:
+                await interaction.response.send_message(embed=error_embed(str(exc)), ephemeral=True)
+                return
+            await schedule_ticket_close(interaction, channel, member, reason, seconds)
+        elif duration is not None:
+            await interaction.response.send_message(embed=error_embed("Set time to True when providing a duration."), ephemeral=True)
+        else:
+            await execute_ticket_close(interaction.client, channel, member, reason, interaction=interaction)
 
     @tree.command(
         name="panel",
@@ -1870,6 +1989,62 @@ def register_commands(tree: app_commands.CommandTree) -> None:
             embed=success_embed("The private DM Assistance Panel was posted successfully."),
             ephemeral=True,
         )
+
+    @tree.command(name="newsletter", description="DM a newsletter to server members or members of a selected role.")
+    @app_commands.guild_only()
+    @app_commands.describe(message="Newsletter message (up to 2,000 characters).", role="Optional recipient role; leave blank to send to all members.")
+    async def newsletter(
+        interaction: discord.Interaction,
+        message: app_commands.Range[str, 1, 2000],
+        role: discord.Role | None = None,
+    ) -> None:
+        guild = interaction.guild
+        caller = interaction.user
+        if guild is None or guild.id != GUILD_ID or not isinstance(caller, discord.Member) or not any(r.id == 1539005297417519205 for r in caller.roles):
+            await interaction.response.send_message(embed=error_embed("Only Delta Founders can send newsletters."), ephemeral=True)
+            return
+        content = message.strip()
+        if not content or (role is not None and role.guild.id != guild.id):
+            await interaction.response.send_message(embed=error_embed("Enter a message and, optionally, a role from this server."), ephemeral=True)
+            return
+        bot = interaction.client
+        if bot._newsletter_running:
+            await interaction.response.send_message(embed=error_embed("A newsletter is already being delivered. Please wait."), ephemeral=True)
+            return
+        bot._newsletter_running = True
+        delivered = failed = 0
+        audience = role.mention if role is not None else "All non-bot members"
+        status = "Complete"
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.defer(ephemeral=True)
+            await interaction.edit_original_response(content="Newsletter delivery started. A private server-log summary will be recorded when it finishes.")
+            async for member in guild.fetch_members(limit=None):
+                if member.bot or (role is not None and role.id != guild.id and member.get_role(role.id) is None):
+                    continue
+                try:
+                    await member.send(content, allowed_mentions=discord.AllowedMentions.none())
+                    delivered += 1
+                except discord.HTTPException:
+                    failed += 1
+                await asyncio.sleep(1)
+        except (discord.HTTPException, aiohttp.ClientError, OSError) as exc:
+            status = "Interrupted"
+            log.warning("Newsletter interrupted: %s", exc)
+        finally:
+            summary = (
+                f"**Audience:** {audience}\n**Delivered:** {delivered}\n"
+                f"**Failed / DMs unavailable:** {failed}\n**Executed by:** {caller.mention} (`{caller.id}`)"
+            )
+            log.info("Newsletter %s: %s, delivered=%s failed=%s actor=%s", status, audience, delivered, failed, caller.id)
+            try:
+                await bot._send_server_log(f"Newsletter Delivery {status}", summary)
+                if not interaction.is_expired():
+                    await interaction.edit_original_response(content=None, embed=_base_embed(title=f"Newsletter Delivery {status}", description=summary), allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException as exc:
+                log.warning("Newsletter completion response unavailable: %s", exc)
+            finally:
+                bot._newsletter_running = False
 
     @tree.command(name="ad", description="Post the Delta Air Lines advertisement as a regular message.")
     @staff_only()
@@ -2643,6 +2818,10 @@ class DeltaBot(commands.Bot):
         )
         self._rr_lock = asyncio.Lock()
         self._active_purges: set[int] = set()
+        self._newsletter_running = False
+        self._active_ticket_closes: set[int] = set()
+        self._scheduled_ticket_closes: dict[int, asyncio.Task] = {}
+        self._scheduling_ticket_closes: set[int] = set()
         self._automod_deletions: set[int] = set()
         self.raid_guard = RaidGuard(self, GUILD_ID)
         self._dm_prompted_users: set[int] = set()
@@ -2758,6 +2937,13 @@ class DeltaBot(commands.Bot):
         authorized_guild = self.get_guild(GUILD_ID)
         self._validate_startup_configuration(authorized_guild)
         if authorized_guild is not None:
+            category = authorized_guild.get_channel(TICKET_CATEGORY_ID)
+            if isinstance(category, discord.CategoryChannel):
+                for channel in category.text_channels:
+                    if is_ticket_channel(channel):
+                        marker = get_topic_value(channel.topic or "", TICKET_SCHEDULE_MARKER)
+                        if marker:
+                            start_scheduled_ticket_close(self, channel, marker)
             await self._grant_executive_ticket_access(authorized_guild)
             await self.raid_guard.install_native(authorized_guild)
         # A push is not necessarily the last deployment of this release.
