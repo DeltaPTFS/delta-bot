@@ -79,6 +79,222 @@ else:
         if not hasattr(client, "delta_reply_sequence"):
             client.delta_reply_sequence = 0
 
+    REPLY_REFERENCE_FIELD = "Reply Reference"
+    MAIN_GUILD_ID = 1538738611988467782
+
+    def add_reply_reference(embed: discord.Embed, record: dict[str, Any]) -> None:
+        ids = [str(record.get(key, "")) for key in ("author_id", "owner_id", "dm_channel_id", "dm_message_id")]
+        if all(value.isdigit() and int(value) > 0 for value in ids):
+            embed.add_field(name=REPLY_REFERENCE_FIELD, value="`" + ":".join(ids) + "`", inline=False)
+
+    def read_reply_reference(message: discord.Message, bot_id: int) -> dict[str, Any] | None:
+        if message.author.id != bot_id:
+            return None
+        for embed in message.embeds:
+            for field in embed.fields:
+                if field.name != REPLY_REFERENCE_FIELD:
+                    continue
+                parts = field.value.strip("`").split(":")
+                if len(parts) != 4 or not all(part.isdigit() and int(part) > 0 for part in parts):
+                    return None
+                author_id, owner_id, dm_channel_id, dm_message_id = map(int, parts)
+                content = embed.description or ""
+                if embed.title != "Support Reply Record":
+                    sections = content.split("\n\n", 1)
+                    if len(sections) == 2:
+                        content = sections[1].rsplit("\n\n", 1)[0]
+                return {
+                    "author_id": author_id, "owner_id": str(owner_id),
+                    "dm_channel_id": dm_channel_id, "dm_message_id": dm_message_id,
+                    "channel_id": message.channel.id, "staff_message_id": message.id,
+                    "content": content, "deleted": False,
+                }
+        return None
+
+    def remember_reply(client: discord.Client, record: dict[str, Any]) -> dict[str, Any]:
+        _ensure_store(client)
+        records = client.delta_reply_records.setdefault(record["channel_id"], [])
+        for existing in records:
+            if existing.get("staff_message_id") == record.get("staff_message_id"):
+                existing.update(record)
+                return existing
+        client.delta_reply_sequence += 1
+        record["seq"] = client.delta_reply_sequence
+        records.append(record)
+        return record
+
+    def _can_delete_own_reply(interaction: discord.Interaction, channel_id: int, author_id: int, category_id: int | None) -> bool:
+        member = interaction.user
+        channel = interaction.channel
+        if (interaction.guild_id != MAIN_GUILD_ID or not isinstance(member, discord.Member)
+                or member.id != author_id or not _is_staff_or_admin(member)
+                or not isinstance(channel, discord.TextChannel) or channel.id != channel_id
+                or channel.category_id != category_id or not _is_ticket_channel(channel)
+                or not channel.permissions_for(member).view_channel
+                or not channel.permissions_for(member).read_message_history):
+            return False
+        restriction = getattr(interaction.client, "ticket_restrictions", {}).get(member.id)
+        if restriction is not None:
+            _, expires_at = restriction
+            if expires_at is None or expires_at > __import__("time").time():
+                return False
+        return True
+
+    async def _delete_selected_reply(interaction: discord.Interaction, staff_message_id: int) -> str:
+        channel = interaction.channel
+        client = interaction.client
+        try:
+            staff_message = await channel.fetch_message(staff_message_id)
+        except discord.NotFound:
+            return "That reply no longer exists."
+        except discord.HTTPException:
+            return "I could not load that reply. Nothing was deleted."
+        record = read_reply_reference(staff_message, client.user.id)
+        if not record or record["author_id"] != interaction.user.id or record["channel_id"] != channel.id:
+            return "That reply is not verified as yours in this ticket. Nothing was deleted."
+        # Resolve the DM for its original customer, not the current ticket owner.
+        try:
+            owner = client.get_user(int(record["owner_id"])) or await client.fetch_user(int(record["owner_id"]))
+            dm_channel = owner.dm_channel or await owner.create_dm()
+            if dm_channel.id != record["dm_channel_id"]:
+                return "The linked customer DM could not be verified. Nothing was deleted."
+            try:
+                dm_message = await dm_channel.fetch_message(record["dm_message_id"])
+                if dm_message.author.id != client.user.id:
+                    return "The linked DM is not a bot reply. Nothing was deleted."
+                await dm_message.delete()
+            except discord.NotFound:
+                pass  # Already removed; it is safe to remove the remaining ticket copy.
+        except discord.HTTPException:
+            return "I could not verify or remove the customer DM. The ticket copy was kept so you can retry."
+        try:
+            await staff_message.delete()
+        except discord.NotFound:
+            pass
+        except discord.HTTPException:
+            return "The customer DM was removed, but the ticket copy could not be deleted. Please retry."
+        record = remember_reply(client, record)
+        record["deleted"] = True
+        deleted = client.delta_deleted_reply_records.setdefault(channel.id, [])
+        if record not in deleted:
+            deleted.append(record)
+        try:
+            await channel.send(
+                embed=_embed("Ticket Reply Deleted", f"**Deleted By:** {interaction.user.mention} (`{interaction.user.id}`)\n**Reply ID:** `{staff_message_id}`", color=DELTA_RED),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException as exc:
+            log.warning("Reply deletion acknowledgement could not be posted: %s", exc)
+        log.info("Reply deleted from ticket and DM: ticket=%s staff_message=%s actor=%s", channel.id, staff_message_id, interaction.user.id)
+        return "Reply deleted from the ticket and the customer's DMs."
+
+    class ReplyDeleteView(discord.ui.View):
+        def __init__(self, actor_id: int, channel_id: int, category_id: int | None, messages: list[tuple[discord.Message, dict[str, Any]]]):
+            super().__init__(timeout=180)
+            self.actor_id = actor_id
+            self.channel_id = channel_id
+            self.category_id = category_id
+            self.messages = messages
+            self.page = 0
+            self.selected_id: int | None = None
+            self.busy = False
+            self.refresh()
+
+        @property
+        def pages(self) -> int:
+            return (len(self.messages) + 24) // 25
+
+        def refresh(self) -> None:
+            self.clear_items()
+            options = []
+            for message, record in self.messages[self.page * 25:(self.page + 1) * 25]:
+                preview = " ".join(record["content"].split()) or "(empty reply)"
+                options.append(discord.SelectOption(
+                    label=preview[:100], value=str(message.id),
+                    description=message.created_at.strftime("%b %d, %Y • %H:%M UTC"),
+                    default=message.id == self.selected_id,
+                ))
+            select = discord.ui.Select(placeholder="Select your reply to delete", min_values=1, max_values=1, options=options, row=0)
+            select.callback = self.select_reply
+            self.add_item(select)
+            for label, style, callback, disabled in (
+                ("Previous", discord.ButtonStyle.secondary, self.previous, self.page == 0),
+                ("Next", discord.ButtonStyle.secondary, self.next, self.page + 1 >= self.pages),
+                ("Delete Reply", discord.ButtonStyle.danger, self.confirm, self.selected_id is None),
+            ):
+                button = discord.ui.Button(label=label, style=style, disabled=disabled, row=1)
+                button.callback = callback
+                self.add_item(button)
+
+        def prompt(self) -> str:
+            if self.selected_id is not None:
+                return f"Selected reply `{self.selected_id}`. Press **Delete Reply** to remove it from the ticket and the customer's DMs. Page {self.page + 1}/{self.pages}."
+            return f"Choose one of your own replies in this ticket. Page {self.page + 1}/{self.pages}."
+
+        async def interaction_check(self, interaction: discord.Interaction) -> bool:
+            if self.busy or not _can_delete_own_reply(interaction, self.channel_id, self.actor_id, self.category_id):
+                await _reply_once(interaction, "This menu is no longer available to you.")
+                return False
+            return True
+
+        async def select_reply(self, interaction: discord.Interaction) -> None:
+            selected = int(interaction.data["values"][0])
+            if selected not in {message.id for message, _ in self.messages[self.page * 25:(self.page + 1) * 25]}:
+                await _reply_once(interaction, "Choose a reply from this page.")
+                return
+            self.selected_id = selected
+            self.refresh()
+            await interaction.response.edit_message(content=self.prompt(), view=self)
+
+        async def previous(self, interaction: discord.Interaction) -> None:
+            self.page = max(0, self.page - 1)
+            self.selected_id = None
+            self.refresh()
+            await interaction.response.edit_message(content=self.prompt(), view=self)
+
+        async def next(self, interaction: discord.Interaction) -> None:
+            self.page = min(self.pages - 1, self.page + 1)
+            self.selected_id = None
+            self.refresh()
+            await interaction.response.edit_message(content=self.prompt(), view=self)
+
+        async def confirm(self, interaction: discord.Interaction) -> None:
+            if self.selected_id is None or self.busy:
+                await _reply_once(interaction, "Select a reply first.")
+                return
+            selected_id = self.selected_id
+            self.busy = True
+            await interaction.response.edit_message(content="Deleting selected reply…", view=None)
+            try:
+                result = await _delete_selected_reply(interaction, selected_id)
+            except Exception as exc:
+                log.exception("Could not complete reply deletion: %s", exc)
+                result = "The reply could not be fully deleted. Check the ticket before retrying."
+            await interaction.edit_original_response(content=result, view=None)
+            self.stop()
+
+    async def open_reply_delete(interaction: discord.Interaction) -> None:
+        channel = interaction.channel
+        if not _can_delete_own_reply(interaction, channel.id, interaction.user.id, channel.category_id):
+            await _reply_once(interaction, "Only authorized support staff can delete their own replies inside this ticket.")
+            return
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
+        messages = []
+        try:
+            async for message in channel.history(limit=None):
+                record = read_reply_reference(message, interaction.client.user.id)
+                if record and record["author_id"] == interaction.user.id:
+                    messages.append((message, record))
+        except discord.HTTPException:
+            await interaction.followup.send("I could not read this ticket's reply history.", ephemeral=True)
+            return
+        if not messages:
+            await interaction.followup.send("No tracked replies of yours were found in this ticket. Older replies sent before tracking was added may not be selectable.", ephemeral=True)
+            return
+        view = ReplyDeleteView(interaction.user.id, channel.id, channel.category_id, messages)
+        await interaction.followup.send(view.prompt(), view=view, ephemeral=True)
+
     def _latest_record(
         client: discord.Client,
         channel_id: int,
@@ -161,7 +377,9 @@ else:
             staff_message = await _fetch_message(interaction.client, record.get("channel_id"), record.get("staff_message_id"))
             dm_message = await _fetch_message(interaction.client, record.get("dm_channel_id"), record.get("dm_message_id"))
             if staff_message is not None:
-                await staff_message.edit(embed=_reply_staff_embed(content, actor, record.get("owner_id")), content=None, allowed_mentions=discord.AllowedMentions.none())
+                staff_embed = _reply_staff_embed(content, actor, record.get("owner_id"))
+                add_reply_reference(staff_embed, record)
+                await staff_message.edit(embed=staff_embed, content=None, allowed_mentions=discord.AllowedMentions.none())
             if dm_message is not None:
                 await dm_message.edit(embed=_reply_dm_embed(content), content=None, allowed_mentions=discord.AllowedMentions.none())
             record["content"] = content
@@ -174,7 +392,7 @@ else:
             staff_message = await _fetch_message(interaction.client, record.get("channel_id"), record.get("staff_message_id"))
             dm_message = await _fetch_message(interaction.client, record.get("dm_channel_id"), record.get("dm_message_id"))
             if staff_message is not None:
-                await staff_message.delete(reason=f"Reply record deleted by {actor}")
+                await staff_message.delete()
             if dm_message is not None:
                 await dm_message.delete()
             record["deleted"] = True
@@ -198,6 +416,9 @@ else:
                     dm = await user.send(embed=_reply_dm_embed(content), allowed_mentions=discord.AllowedMentions.none())
                     record["dm_message_id"] = dm.id
                     record["dm_channel_id"] = dm.channel.id
+                    restored_embed = _reply_staff_embed(content, actor, owner_id)
+                    add_reply_reference(restored_embed, record)
+                    await staff.edit(embed=restored_embed, allowed_mentions=discord.AllowedMentions.none())
                 except (discord.Forbidden, discord.NotFound, discord.HTTPException):
                     pass
             record["deleted"] = False
