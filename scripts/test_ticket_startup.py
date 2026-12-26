@@ -118,6 +118,65 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot._send_server_log.await_count, 2)
         self.assertEqual(self.bot._send_server_log.call_args.args[0], "Audit — Channel Create")
 
+    async def test_customer_dm_typing_relays_only_to_matching_ticket(self):
+        guild = self.channel.guild
+        category = MagicMock(spec=discord.CategoryChannel)
+        unrelated = MagicMock(spec=discord.TextChannel)
+        unrelated.topic = f"{main.DM_TICKET_OWNER_MARKER} 555"
+        unrelated.typing = AsyncMock()
+        category.channels = [unrelated, self.channel]
+        guild.get_channel.return_value = category
+        self.bot.get_guild = MagicMock(return_value=guild)
+        self.channel.permissions_for.return_value.view_channel = False
+        self.channel.typing = AsyncMock()
+        payload = SimpleNamespace(guild_id=None, user_id=789, user=None)
+
+        await self.bot.on_raw_typing(payload)
+        await self.bot.on_raw_typing(payload)
+        self.channel.typing.assert_awaited_once()
+        unrelated.typing.assert_not_awaited()
+        self.channel.send.assert_not_awaited()
+
+        # A subsequent real event can refresh the native indicator.
+        self.bot._ticket_typing_cooldown.clear()
+        await self.bot.on_raw_typing(payload)
+        self.assertEqual(self.channel.typing.await_count, 2)
+
+    async def test_typing_ignores_guild_events_bots_missing_tickets_and_restrictions(self):
+        guild = self.channel.guild
+        category = MagicMock(spec=discord.CategoryChannel)
+        category.channels = [self.channel]
+        guild.get_channel.return_value = category
+        self.bot.get_guild = MagicMock(return_value=guild)
+        self.channel.permissions_for.return_value.view_channel = False
+        self.channel.typing = AsyncMock()
+
+        for payload in (
+            SimpleNamespace(guild_id=main.GUILD_ID, user_id=789, user=None),
+            SimpleNamespace(guild_id=None, user_id=self.bot.user.id, user=None),
+            SimpleNamespace(guild_id=None, user_id=789, user=SimpleNamespace(bot=True)),
+            SimpleNamespace(guild_id=None, user_id=555, user=None),
+        ):
+            await self.bot.on_raw_typing(payload)
+        self.bot.ticket_restrictions[789] = ("blocked", None)
+        await self.bot.on_raw_typing(SimpleNamespace(guild_id=None, user_id=789, user=None))
+        self.channel.typing.assert_not_awaited()
+
+    async def test_typing_does_not_relay_to_closing_or_public_ticket(self):
+        guild = self.channel.guild
+        category = MagicMock(spec=discord.CategoryChannel)
+        category.channels = [self.channel]
+        guild.get_channel.return_value = category
+        self.bot.get_guild = MagicMock(return_value=guild)
+        self.channel.typing = AsyncMock()
+        payload = SimpleNamespace(guild_id=None, user_id=789, user=None)
+        self.bot._active_ticket_closes.add(self.channel.id)
+        await self.bot.on_raw_typing(payload)
+        self.bot._active_ticket_closes.clear()
+        self.channel.permissions_for.return_value.view_channel = True
+        await self.bot.on_raw_typing(payload)
+        self.channel.typing.assert_not_awaited()
+
     async def test_setup_syncs_all_commands_only_to_authorized_guild(self):
         synced = []
 

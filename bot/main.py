@@ -522,7 +522,7 @@ def get_ticket_owner_id(channel: discord.TextChannel) -> int | None:
 
 async def find_existing_ticket(
     guild: discord.Guild,
-    user: discord.abc.User,
+    user: discord.abc.Snowflake,
 ) -> discord.TextChannel | None:
     category = guild.get_channel(TICKET_CATEGORY_ID)
     if category is None or not isinstance(category, discord.CategoryChannel):
@@ -2612,6 +2612,7 @@ intents = discord.Intents.default()
 intents.members = True
 intents.reactions = True
 intents.message_content = True
+intents.dm_typing = True
 intents.moderation = True
 intents.invites = True
 intents.webhooks = True
@@ -2845,6 +2846,7 @@ class DeltaBot(commands.Bot):
         self._active_purges: set[int] = set()
         self._newsletter_running = False
         self._active_ticket_closes: set[int] = set()
+        self._ticket_typing_cooldown: set[int] = set()
         self._scheduled_ticket_closes: dict[int, asyncio.Task] = {}
         self._scheduling_ticket_closes: set[int] = set()
         self._automod_deletions: set[int] = set()
@@ -3422,6 +3424,44 @@ class DeltaBot(commands.Bot):
             "**Message:** *(content was not cached)*",
             color=DELTA_RED,
         )
+
+    async def on_raw_typing(self, payload: discord.RawTypingEvent) -> None:
+        """Mirror customer DM typing into their existing private support ticket."""
+        # Raw events work even when a customer's DM and user are not cached.
+        # Ignore all server typing (including our own mirrored indicator).
+        if payload.guild_id is not None or self.user is None or payload.user_id == self.user.id:
+            return
+        if getattr(payload.user, "bot", False):
+            return
+
+        guild = self.get_guild(GUILD_ID)
+        if guild is None:
+            return
+        restriction = self.ticket_restrictions.get(payload.user_id)
+        if restriction is not None:
+            _, expires_at = restriction
+            if expires_at is None or expires_at > time.time():
+                return
+
+        ticket = await find_existing_ticket(guild, discord.Object(id=payload.user_id))
+        if (
+            ticket is None
+            or ticket.id in self._active_ticket_closes
+            or ticket.id in self._ticket_typing_cooldown
+            or ticket.permissions_for(guild.default_role).view_channel
+        ):
+            return
+
+        # A single native typing signal expires automatically. Renew it only
+        # when Discord sends another customer typing event; never poll drafts.
+        self._ticket_typing_cooldown.add(ticket.id)
+        asyncio.get_running_loop().call_later(
+            4, self._ticket_typing_cooldown.discard, ticket.id
+        )
+        try:
+            await ticket.typing()
+        except (discord.HTTPException, aiohttp.ClientError, OSError) as exc:
+            log.debug("Could not mirror typing in ticket %s: %s", ticket.id, exc)
 
     async def on_message(self, message: discord.Message) -> None:
         """Relay customer DMs and claimed support-channel replies."""
