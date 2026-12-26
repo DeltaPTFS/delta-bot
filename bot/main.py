@@ -3229,6 +3229,26 @@ class DeltaBot(commands.Bot):
             return
         await self.raid_guard.on_audit(entry)
         action = entry.action.name
+        # Bot-created DM tickets already have a dedicated creation log. Audit
+        # delivery may arrive before the channel is cached, so read its original
+        # topic from the audit changes or use the bot's ticket creation reason.
+        if action == "channel_create" and self.user is not None:
+            actor_id = getattr(entry, "user_id", None) or getattr(entry.user, "id", None)
+            if actor_id == self.user.id:
+                topic = getattr(entry.after, "topic", None)
+                if not isinstance(topic, str):
+                    topic = getattr(entry.target, "topic", None)
+                if (
+                    (entry.reason or "").startswith("DM HelpDesk ticket opened by ")
+                    or (
+                        isinstance(topic, str)
+                        and (
+                            get_topic_value(topic, DM_TICKET_OWNER_MARKER) is not None
+                            or get_topic_value(topic, DM_TICKET_CATEGORY_MARKER) is not None
+                        )
+                    )
+                ):
+                    return
         # Message deletes have separate gateway logs; this records the moderator action.
         target = entry.target
         actor = entry.user

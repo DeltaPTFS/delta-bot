@@ -446,17 +446,24 @@ else:
             if isinstance(channel, discord.TextChannel) and _is_ticket_channel(channel):
                 owner_id = _get_topic_value(channel.topic or "", DM_TICKET_OWNER_MARKER)
                 category_key = _get_topic_value(channel.topic or "", DM_TICKET_CATEGORY_MARKER)
-                await _send_to_log_channel(
-                    self._state._get_client(),
-                    title="Ticket Created",
-                    description=(
-                        f"**Ticket:** {channel.mention} (`{channel.id}`)\n"
-                        f"**Channel Name:** `{channel.name}`\n"
-                        f"**Customer ID:** `{owner_id or 'unknown'}`\n"
-                        f"**Category:** `{category_key or 'unknown'}`"
-                    ),
-                    color=DELTA_BLUE,
+                client = self._state._get_client()
+                description = (
+                    f"**Ticket:** {channel.mention} (`{channel.id}`)\n"
+                    f"**Channel Name:** `{channel.name}`\n"
+                    + (f"**Customer:** <@{owner_id}>\n" if owner_id and owner_id.isdigit() else "")
+                    + f"**Customer ID:** `{owner_id or 'unknown'}`\n"
+                    f"**Category:** `{category_key or 'unknown'}`"
                 )
+                # Use the same private server-log destination as ordinary audit
+                # events, retaining the legacy sender for other client types.
+                send_server_log = getattr(client, "_send_server_log", None)
+                if callable(send_server_log):
+                    await send_server_log("Ticket Channel Created", description, color=DELTA_BLUE)
+                else:
+                    await _send_to_log_channel(
+                        client, title="Ticket Channel Created",
+                        description=description, color=DELTA_BLUE,
+                    )
             return channel
 
         discord.Guild.create_text_channel = _create_text_channel_with_ticket_log

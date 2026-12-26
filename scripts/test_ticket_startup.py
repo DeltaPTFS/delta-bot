@@ -76,6 +76,48 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         self.channel.topic = topic
         return self.channel
 
+    async def test_ticket_create_audit_is_suppressed_without_skipping_security(self):
+        self.bot.raid_guard.on_audit = AsyncMock()
+        entry = SimpleNamespace(
+            guild=self.channel.guild,
+            action=discord.AuditLogAction.channel_create,
+            user=self.bot.user, user_id=self.bot.user.id,
+            target=SimpleNamespace(id=456),
+            reason="DM HelpDesk ticket opened by example (789)",
+            after=SimpleNamespace(),
+        )
+        await self.bot.on_audit_log_entry_create(entry)
+        self.bot.raid_guard.on_audit.assert_awaited_once_with(entry)
+        self.bot._send_server_log.assert_not_awaited()
+
+    async def test_ticket_create_audit_reads_topic_even_without_reason(self):
+        self.bot.raid_guard.on_audit = AsyncMock()
+        entry = SimpleNamespace(
+            guild=self.channel.guild,
+            action=discord.AuditLogAction.channel_create,
+            user=None, user_id=self.bot.user.id,
+            target=SimpleNamespace(id=456),
+            reason=None,
+            after=SimpleNamespace(topic=self.channel.topic),
+        )
+        await self.bot.on_audit_log_entry_create(entry)
+        self.bot._send_server_log.assert_not_awaited()
+
+    async def test_regular_channel_creation_still_logged(self):
+        self.bot.raid_guard.on_audit = AsyncMock()
+        for actor_id in (self.bot.user.id, 321):
+            entry = SimpleNamespace(
+                guild=self.channel.guild,
+                action=discord.AuditLogAction.channel_create,
+                user=SimpleNamespace(id=actor_id), user_id=actor_id,
+                target=SimpleNamespace(id=456, topic="Ordinary channel"),
+                reason="Created a channel", id=42,
+                before=[], after=[],
+            )
+            await self.bot.on_audit_log_entry_create(entry)
+        self.assertEqual(self.bot._send_server_log.await_count, 2)
+        self.assertEqual(self.bot._send_server_log.call_args.args[0], "Audit — Channel Create")
+
     async def test_setup_syncs_all_commands_only_to_authorized_guild(self):
         synced = []
 
