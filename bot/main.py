@@ -12,9 +12,12 @@ Requires a .env file with:
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import logging
 import os
 import re
+import secrets
 import subprocess
 import threading
 import time
@@ -84,6 +87,10 @@ XMARK_EMOJI                = "❌"
 # two concurrent gateway deliveries can both check history before either copy is
 # posted and then create duplicate embeds.
 CUSTOMER_RELAY_LOCKS: dict[int, asyncio.Lock] = {}
+FORMAT_REFERENCE_LOCK = asyncio.Lock()
+FORMAT_REFERENCE_MARKER = "Delta Hiring Reference:"
+HIRING_ACCEPTANCE_FORMATS = frozenset({"application_accepted", "application_accepted_hr"})
+HIRING_OWNERS = frozenset({1263248306264608871, 874702650845843466})
 
 DELTA_AD_MESSAGE = "## Delta Air Lines | SkyTeam\n\n-# 1021 N Outer Loop Rd, East Point, GA, 30344.\n\n> **Delta Air Lines,** based in [**Atlanta Georgia**](https://cdn.discordapp.com/attachments/888866871615574047/1541640215003795577/Delta_Airlines_Skipping_Class_1.png?ex=6a8e53d5&is=6a8d0255&hm=9c8bbca2a41879a3b587d4e5d74da57a7e4836a6e8810bbef912ca305dd3cfc2&) is **one** of the **largest airlines** in the **world.** With **over [5,000](https://cdn.discordapp.com/attachments/888866871615574047/1541640215829942303/Delta_Airlines_Skipping_Class.png?ex=6a8e53d5&is=6a8d0255&hm=d71e7ec744e953c758d36359954e7bc5d17d283432e6518063626ebb8dbb305f&) flights** operated daily. Positing itself as a **[premium focused global airline,](https://cdn.discordapp.com/attachments/1539005076436291685/1540977285128130680/Delta_Airlines_Banner_Bottom.png?ex=6a8de4ae&is=6a8c932e&hm=11e8e1128bf7f39587326d06955556507f4ce9c6f174573db9cb92a516c67784&)** Delta Air Lines aims at providing the **best experience possible** for all our customers. **From Expansion** to more than **300 destinations served** across the **globe,** come see what we can offer for [**yourself.**](https://discord.gg/u8GJF2br2M)"
 
@@ -245,13 +252,56 @@ def connected_embed() -> discord.Embed:
     return _base_embed(description=CONNECTED_MESSAGE)
 
 
-def support_format_embed(format_key: str) -> discord.Embed:
+def support_banner_file() -> discord.File:
+    """Attach the user-supplied banner to each manual format notice."""
+    path = Path(__file__).with_name("support-banner.png.b64")
+    return discord.File(io.BytesIO(base64.b64decode(path.read_text(encoding="ascii"))),
+                        filename="delta-support-banner.png")
+
+
+def support_format_embed(format_key: str, reference: str | None = None) -> discord.Embed:
     """Build one of the customer-safe canned support notices."""
     try:
         message = SUPPORT_FORMATS[format_key]
     except KeyError as exc:
         raise ValueError(f"Unknown support format: {format_key}") from exc
+    if "{reference}" in message:
+        if reference is None or not re.fullmatch(r"[1-9][0-9]{4}", reference):
+            raise ValueError("A valid five-digit hiring reference is required.")
+        message = message.replace("{reference}", reference)
     return _base_embed(description=message)
+
+
+async def format_hiring_reference(channel: discord.TextChannel, supplied: str | None = None) -> str:
+    """Keep one reference on each open ticket; reuse the Crew hiring reference if supplied."""
+    if supplied is not None and not re.fullmatch(r"[1-9][0-9]{4}", supplied):
+        raise ValueError("The reference must contain five digits (10000–99999).")
+    async with FORMAT_REFERENCE_LOCK:
+        # Refresh the ticket in case another command has already saved a reference.
+        current = await channel.guild.fetch_channel(channel.id)
+        existing = get_topic_value(current.topic or "", FORMAT_REFERENCE_MARKER)
+        if existing:
+            if supplied and supplied != existing:
+                raise ValueError("This ticket already has reference " + existing + ".")
+            if not re.fullmatch(r"[1-9][0-9]{4}", existing):
+                raise ValueError("This ticket has an invalid stored reference; contact Ownership.")
+            return existing
+        used = {get_topic_value(c.topic or "", FORMAT_REFERENCE_MARKER)
+                for c in channel.guild.text_channels if c.id != channel.id}
+        if supplied and supplied in used:
+            raise ValueError("That reference is already assigned to another open ticket.")
+        chosen = supplied
+        if chosen is None:
+            for _ in range(100):
+                candidate = str(10000 + secrets.randbelow(90000))
+                if candidate not in used:
+                    chosen = candidate
+                    break
+        if chosen is None:
+            raise ValueError("Unable to allocate a reference. Try again.")
+        await current.edit(topic=set_topic_value(current.topic or "", FORMAT_REFERENCE_MARKER, chosen),
+                           reason="Record hiring reference")
+        return chosen
 
 
 # ════════════════════════════════════════════════════════════════════════════════
@@ -664,6 +714,7 @@ async def send_embed_to_ticket_owner(
     client: discord.Client,
     channel: discord.TextChannel,
     embed: discord.Embed,
+    *, banner: bool = False,
 ) -> bool:
     """Deliver a ticket command's full embed to the customer in DMs."""
     owner_id = get_topic_value(channel.topic or "", DM_TICKET_OWNER_MARKER)
@@ -671,7 +722,10 @@ async def send_embed_to_ticket_owner(
         return False
     try:
         user = client.get_user(int(owner_id)) or await client.fetch_user(int(owner_id))
-        await user.send(embed=embed)
+        if banner:
+            await user.send(embed=embed, file=support_banner_file(), allowed_mentions=discord.AllowedMentions.none())
+        else:
+            await user.send(embed=embed)
         return True
     except (discord.Forbidden, discord.NotFound, discord.HTTPException) as exc:
         log.warning("Could not deliver ticket command to owner %s: %s", owner_id, exc)
@@ -2206,11 +2260,12 @@ def register_commands(tree: app_commands.CommandTree) -> None:
         description="Send a prewritten Delta support notice to this ticket's customer.",
     )
     @staff_only()
-    @app_commands.describe(format="The notice format to send.")
+    @app_commands.describe(format="The notice format to send.", reference="Optional existing five-digit Crew hiring reference for acceptance notices.")
     @app_commands.choices(format=format_choices)
     async def format_notice(
         interaction: discord.Interaction,
         format: app_commands.Choice[str],
+        reference: str | None = None,
     ) -> None:
         channel = interaction.channel
         if not isinstance(channel, discord.TextChannel):
@@ -2226,29 +2281,52 @@ def register_commands(tree: app_commands.CommandTree) -> None:
             )
             return
 
-        # Construct one customer-safe embed and use the exact same payload for
-        # the DM and staff-side record. No agent name, mention, avatar, or ID is
-        # included in any customer-facing format.
-        embed = support_format_embed(format.value)
+        acceptance = format.value in HIRING_ACCEPTANCE_FORMATS
+        if acceptance and interaction.user.id not in HIRING_OWNERS:
+            await interaction.response.send_message(
+                embed=error_embed("Only Ownership may send application acceptance notices while hiring is restricted."),
+                ephemeral=True,
+            )
+            return
+        if reference and not acceptance:
+            await interaction.response.send_message(embed=error_embed("A hiring reference applies only to application acceptance notices."), ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            reference = await format_hiring_reference(channel, reference) if acceptance else None
+            embed = support_format_embed(format.value, reference)
+            embed.set_image(url="attachment://delta-support-banner.png")
+        except (ValueError, discord.HTTPException) as exc:
+            await interaction.followup.send(embed=error_embed(str(exc)), ephemeral=True)
+            return
+
         followup = _SUPPORT_FORMAT_DATA[format.value].get("followup")
-        delivered = await send_embed_to_ticket_owner(interaction.client, channel, embed)
+        delivered = await send_embed_to_ticket_owner(interaction.client, channel, embed, banner=True)
+        followup_delivered = False
         if delivered and followup:
             owner_id = get_ticket_owner_id(channel)
-            if owner_id is not None:
-                try:
-                    user = interaction.client.get_user(owner_id) or await interaction.client.fetch_user(owner_id)
-                    await user.send(followup, allowed_mentions=discord.AllowedMentions.none())
-                except (discord.Forbidden, discord.NotFound, discord.HTTPException) as exc:
-                    log.warning("Could not deliver format follow-up to owner %s: %s", owner_id, exc)
-        await interaction.response.send_message(
-            embed=success_embed(
-                f"The **{format.name}** notice was delivered to the customer's DMs."
-                if delivered else
-                "The notice was posted here, but the customer's DMs could not be reached."
-            ),
-            ephemeral=True,
-        )
-        await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+            try:
+                user = interaction.client.get_user(owner_id) or await interaction.client.fetch_user(owner_id)
+                await user.send(followup, allowed_mentions=discord.AllowedMentions.none())
+                followup_delivered = True
+            except (discord.Forbidden, discord.NotFound, discord.HTTPException) as exc:
+                log.warning("Could not deliver format follow-up to owner %s: %s", owner_id, exc)
+
+        # Staff-side copies preserve the same order and use a normal message
+        # for the advertisement, so staff and customers can copy the code block.
+        await channel.send(embed=embed, file=support_banner_file(), allowed_mentions=discord.AllowedMentions.none())
+        if followup:
+            await channel.send(followup, allowed_mentions=discord.AllowedMentions.none())
+
+        if not delivered:
+            status = "The notice was posted here, but the customer's DMs could not be reached."
+        elif followup and not followup_delivered:
+            status = "The notice was delivered, but the separate advertisement DM failed. Copy it from this ticket to resend."
+        else:
+            status = f"The **{format.name}** notice was delivered to the customer's DMs."
+        if reference:
+            status += f" Reference: `{reference}`."
+        await interaction.followup.send(embed=success_embed(status), ephemeral=True)
 
     # /ticket control and /ticket admin — consolidated ticket operations
     ticket_group = app_commands.Group(name="ticket", description="Manage support tickets.")
