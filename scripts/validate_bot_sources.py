@@ -69,15 +69,29 @@ def validate_support_formats() -> None:
     formats = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(formats, dict) or not formats:
         raise ValueError(f"{path}: expected a non-empty object")
-    if "unavailable" in formats:
-        raise ValueError(f"{path}: the removed unavailable response was restored")
+    expected = ("connected", "inactive", "unavailable", "skymiles_signup", "partnership_application", "partnership_submitted", "partnership_accepted", "partnership_denied", "leadership", "hr", "tech_ops", "direct_entry", "application_submitted", "application_accepted_hr", "application_accepted", "application_denied", "resolved")
+    # Existing installations can move to the refreshed set in a later commit.
+    if "application_accepted_hr" in formats and tuple(formats) != expected:
+        raise ValueError(f"{path}: support formats are not in the approved order")
     for key, value in formats.items():
         if not isinstance(value, dict):
             raise ValueError(f"{path}: {key!r} must be an object")
         if not all(isinstance(value.get(field), str) and value[field] for field in ("label", "message")):
             raise ValueError(f"{path}: {key!r} requires non-empty label and message strings")
+        followup = value.get("followup")
+        if followup is not None and (not isinstance(followup, str) or not 0 < len(followup) <= 2000):
+            raise ValueError(f"{path}: {key!r} has an invalid plain-text follow-up")
         if len(value["message"]) > 4096:
             raise ValueError(f"{path}: {key!r} exceeds Discord's embed description limit")
+
+    if "application_accepted_hr" in formats:
+        for key in ("application_accepted_hr", "application_accepted"):
+            if formats[key]["message"].count("{reference}") != 1:
+                raise ValueError(f"{path}: {key!r} must have one reference placeholder")
+        if "HR+ Application Notice" not in formats["application_accepted_hr"]["message"] or "HR+ Application Notice" in formats["application_accepted"]["message"]:
+            raise ValueError(f"{path}: internship notice must be limited to HR+")
+        if not formats["partnership_accepted"]["followup"].startswith("```"):
+            raise ValueError(f"{path}: partnership ad must be a copyable plain-message code block")
 
     for key in ("leadership", "hr"):
         message = formats[key]["message"]
