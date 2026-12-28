@@ -234,6 +234,58 @@ class RaidGuard:
         self.native_ids = set()
         self.native_lock = asyncio.Lock()
         self.last_prune = 0
+        self.exceptions = {}
+        self.seen_messages = {}
+
+    def active_exceptions(self):
+        now = time.time()
+        self.exceptions = {k: v for k, v in self.exceptions.items() if v["expires"] > now}
+        return self.exceptions
+
+    def routine_exempt(self, member, user_id, channel_id):
+        if user_id in FOUNDER_IDS:
+            return True
+        roles = {r.id for r in getattr(member, "roles", ())}
+        return any((v["channel"] is None or v["channel"] == channel_id)
+                   and (uid == user_id if kind == "user" else uid in roles)
+                   for (kind, uid), v in self.active_exceptions().items())
+
+    def register_exception_command(self, tree):
+        @tree.command(name="security-exception", description="Designated founder: manage temporary routine raid exceptions")
+        @discord.app_commands.choices(action=[
+            discord.app_commands.Choice(name="Disable routine checks", value="disable"),
+            discord.app_commands.Choice(name="Enable routine checks", value="enable"),
+            discord.app_commands.Choice(name="List active exceptions", value="list")])
+        async def security_exception(interaction: discord.Interaction, action: str,
+                                     role: discord.Role | None = None, user: discord.Member | None = None,
+                                     channel: discord.TextChannel | None = None,
+                                     hours: discord.app_commands.Range[int, 1, 24] = 24,
+                                     reason: str = ""):
+            if interaction.guild_id != self.guild_id or interaction.user.id != 1263248306264608871:
+                await interaction.response.send_message("Only the designated Delta Founder may manage security exceptions.", ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True)
+            if action == "list":
+                entries = [f"{kind} {uid} until <t:{int(v['expires'])}:F>" + (f" in <#{v['channel']}>" if v["channel"] else "")
+                           for (kind, uid), v in self.active_exceptions().items()]
+                await interaction.followup.send("**Security exceptions**\n" + ("\n".join(entries) or "No temporary exceptions are active.") + "\nFounder routine posts are exempt. Native AutoMod and critical raid protection remain active.", allowed_mentions=discord.AllowedMentions.none())
+                return
+            if (bool(role) == bool(user) or (role and (role.is_default() or role.managed)) or (user and user.bot)):
+                await interaction.followup.send("Choose exactly one human member or non-managed role other than @everyone.")
+                return
+            key = ("role", role.id) if role else ("user", user.id)
+            if action == "enable":
+                self.exceptions.pop(key, None)
+                await self.report("Security exception removed", f"Actor: {interaction.user.id} | {key}")
+                await interaction.followup.send("Routine raid checks restored.")
+                return
+            if action != "disable" or not reason.strip():
+                await interaction.followup.send("Provide a reason to disable routine checks.")
+                return
+            expiry = time.time() + hours * 3600
+            self.exceptions[key] = {"expires": expiry, "channel": channel.id if channel else None}
+            await self.report("Security exception enabled", f"Actor: {interaction.user.id} | {key} | Channel: {channel.id if channel else 'all'} | Expires: {int(expiry)} | Reason: {safe_alert_text(reason, 300)}")
+            await interaction.followup.send(f"Routine checks relaxed until <t:{int(expiry)}:F>. Native AutoMod, critical raid protection and audit logging remain active. Restart restores defaults.")
 
     def reviewers(self, guild):
         # Both verified Delta founders (Cookie and GRAH), as configured in crew-operations.
@@ -410,6 +462,10 @@ class RaidGuard:
         now = time.monotonic()
         if len(self.native_activity) > 1000:
             self.native_activity = {k: v for k, v in self.native_activity.items() if v and now-v[-1] < WINDOW}
+        member = guild.get_member(execution.user_id)
+        if (trigger == kinds.spam and self.routine_exempt(member, execution.user_id, getattr(execution, "channel_id", None))
+                and not MASS_PING.search(getattr(execution, "content", "") or "") and not content_flood(getattr(execution, "content", "") or "")):
+            return
         recent = self.native_activity.setdefault(execution.user_id, deque(maxlen=10))
         while recent and now-recent[0] >= WINDOW:
             recent.popleft()
@@ -615,8 +671,16 @@ class RaidGuard:
         if message.webhook_id or (message.author.bot and not content_flood(message.content)):
             return False
         now = time.monotonic()
+        message_id = getattr(message, "id", None)
+        if message_id is not None:
+            fingerprint_now = normalized(message.content or "")
+            previous = self.seen_messages.get(message_id)
+            if previous is not None and previous[0] == fingerprint_now:
+                return False
+            self.seen_messages[message_id] = (fingerprint_now, now)
         if now - self.last_prune > WINDOW:
             self.last_prune = now
+            self.seen_messages = {k: v for k, v in self.seen_messages.items() if now-v[1] < WINDOW}
             self.activity = {k: v for k, v in self.activity.items() if v and now - v[-1][0] < WINDOW}
             self.alerted = {k: v for k, v in self.alerted.items() if now - v < 600}
             self.campaigns = {k: v for k, v in self.campaigns.items() if v and now-v[-1][0] < 20}
@@ -661,7 +725,7 @@ class RaidGuard:
             reason = "Unauthorized or repeated mass/role ping within 60 seconds"
         elif len(message.mentions) + len(message.role_mentions) > 3:
             reason = "Excessive mentions"
-        elif (duplicates >= 3 and len(fingerprint) >= 20) or ratelimit >= 8 or len(entries) >= 20:
+        elif not self.routine_exempt(author, author.id, message.channel.id) and ((duplicates >= 3 and len(fingerprint) >= 20) or ratelimit >= 8 or len(entries) >= 20):
             reason = "Rapid or repeated message spam"
         elif len(message.attachments) >= 8 and ratelimit >= 3:
             reason = "Attachment flooding"
