@@ -2864,6 +2864,7 @@ class DeltaBot(commands.Bot):
         self.add_view(ServerAssistancePanelView(self))
         register_commands(self.tree)
         register_reaction_roles(self)
+        self.raid_guard.register_exception_command(self.tree)
         # Extensions must be registered before copy_global_to, not during sync.
         import runtime_ticket_controls
         runtime_ticket_controls.register_extra_commands(self.tree)
