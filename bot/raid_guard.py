@@ -14,6 +14,8 @@ import discord
 
 log = logging.getLogger(__name__)
 FOUNDER_IDS = frozenset({1263248306264608871, 874702650845843466})
+# Ownership-approved account-specific exemption; does not grant Discord permissions.
+FULL_ENFORCEMENT_EXEMPT_ID = 874702650845843466
 MASS_PING = re.compile(r"(?i)@(?:everyone|here)\b|<@&[0-9]+>")
 INVITE = re.compile(r"(?i)(?:discord(?:app)?\.com/invite/|discord\.gg/)")
 LINK = re.compile(r"(?i)https?://|www\.")
@@ -158,6 +160,9 @@ class RaidReview(discord.ui.View):
                 await interaction.followup.send("This case has already been decided.")
                 return
             if ban:
+                if self.guard.enforcement_exempt(self.suspect.id):
+                    await interaction.followup.send("This member is exempt from automatic security enforcement.")
+                    return
                 if self.suspect.id == self.guild.owner_id:
                     await interaction.followup.send("Discord does not allow bots to ban the server owner. Transfer ownership or resolve manually.")
                     return
@@ -237,6 +242,9 @@ class RaidGuard:
         self.exceptions = {}
         self.seen_messages = {}
 
+    def enforcement_exempt(self, user_id):
+        return self.guild_id == 1538738611988467782 and user_id == FULL_ENFORCEMENT_EXEMPT_ID
+
     def active_exceptions(self):
         now = time.time()
         self.exceptions = {k: v for k, v in self.exceptions.items() if v["expires"] > now}
@@ -268,7 +276,7 @@ class RaidGuard:
             if action == "list":
                 entries = [f"{kind} {uid} until <t:{int(v['expires'])}:F>" + (f" in <#{v['channel']}>" if v["channel"] else "")
                            for (kind, uid), v in self.active_exceptions().items()]
-                await interaction.followup.send("**Security exceptions**\n" + ("\n".join(entries) or "No temporary exceptions are active.") + "\nFounder routine posts are exempt. Native AutoMod and critical raid protection remain active.", allowed_mentions=discord.AllowedMentions.none())
+                await interaction.followup.send("**Security exceptions**\n" + ("\n".join(entries) or "No temporary exceptions are active.") + "\nFounder routine posts are exempt. The designated founder account 874702650845843466 is exempt from bot enforcement in Main; native AutoMod and webhook restrictions remain active.", allowed_mentions=discord.AllowedMentions.none())
                 return
             if (bool(role) == bool(user) or (role and (role.is_default() or role.managed)) or (user and user.bot)):
                 await interaction.followup.send("Choose exactly one human member or non-managed role other than @everyone.")
@@ -349,6 +357,8 @@ class RaidGuard:
             log.info("Raid Guard native rules active: %s/3 (runtime checks also enabled)", len(self.native_ids))
 
     async def review(self, guild, suspect, reason, *, case_key=None, evidence=None):
+        if self.enforcement_exempt(suspect.id):
+            return
         key = suspect.id if case_key is None else case_key
         if key in self.pending:
             return
@@ -427,7 +437,7 @@ class RaidGuard:
 
     async def contain(self, guild, member, reason, evidence=None):
         # Reserve review only after the first timeout attempt completes, not while a concurrent callback is pending.
-        if not isinstance(member, discord.Member):
+        if not isinstance(member, discord.Member) or self.enforcement_exempt(member.id):
             return
         prior = self.containment.get(member.id)
         if prior and time.monotonic()-prior[0] < 10 and "pending" in prior[1]:
@@ -462,6 +472,8 @@ class RaidGuard:
         now = time.monotonic()
         if len(self.native_activity) > 1000:
             self.native_activity = {k: v for k, v in self.native_activity.items() if v and now-v[-1] < WINDOW}
+        if self.enforcement_exempt(execution.user_id):
+            return
         member = guild.get_member(execution.user_id)
         if (trigger == kinds.spam and self.routine_exempt(member, execution.user_id, getattr(execution, "channel_id", None))
                 and not MASS_PING.search(getattr(execution, "content", "") or "") and not content_flood(getattr(execution, "content", "") or "")):
@@ -481,7 +493,7 @@ class RaidGuard:
         await self.contain(guild, member, "Discord AutoMod blocked high-confidence or repeated raid-pattern messages", evidence=content)
 
     async def on_join(self, member):
-        if member.guild.id != self.guild_id or member.bot:
+        if member.guild.id != self.guild_id or member.bot or self.enforcement_exempt(member.id):
             return
         now = time.monotonic()
         while self.joins and now - self.joins[0][0] >= WINDOW:
@@ -534,6 +546,8 @@ class RaidGuard:
         async def ban_creator():
             if not actor_id:
                 return "Automatic ban not issued: creator could not be verified."
+            if self.enforcement_exempt(actor_id):
+                return "Automatic ban skipped: Ownership-approved enforcement exemption."
             if actor_id in {guild.owner_id, getattr(self.bot.user, "id", None)}:
                 return "Automatic ban unavailable: Discord owner or bot account; immediate manual intervention required."
             try:
@@ -565,7 +579,10 @@ class RaidGuard:
                 log.warning("Webhook history unavailable: %s", exc)
         details = f"Unauthorized webhook creation (audit {entry.id}, webhook {target_id or 'unknown'}, removed: {removed})"
         status = await ban_task
-        await self.webhook_alert(guild, security_format(actor_id, str(entry.user or actor_id), details, voting=False, status=status, guild=guild))
+        if self.enforcement_exempt(actor_id):
+            await self.report("Raid Guard — exempt account webhook", f"Actor: {actor_id} | {details} | {status}")
+        else:
+            await self.webhook_alert(guild, security_format(actor_id, str(entry.user or actor_id), details, voting=False, status=status, guild=guild))
 
     async def on_audit(self, entry):
         """Flag privilege escalation and destructive bursts; no blind role undo or blanket lockdown."""
@@ -577,6 +594,9 @@ class RaidGuard:
             return
         kind = entry.action.name
         target = getattr(entry.target, "id", "unknown")
+        if self.enforcement_exempt(actor.id):
+            # Preserve the server's normal audit trail without security review or punishment.
+            return
         risky = privilege_changes(entry)
         if risky and (actor.id not in self.reviewers(entry.guild) or 'administrator' in risky):
             await self.security_notice(entry.guild, (actor.id, "privilege"), "Raid Guard — privilege escalation",
@@ -662,6 +682,8 @@ class RaidGuard:
     async def inspect(self, message):
         guild = message.guild
         if guild is None or guild.id != self.guild_id or message.author.id == getattr(self.bot.user, "id", None):
+            return False
+        if not message.webhook_id and self.enforcement_exempt(message.author.id):
             return False
         # Native interaction responses are application-generated, not user-created webhooks.
         if message.webhook_id and not (getattr(message, "interaction_metadata", None) or getattr(message, "interaction", None)):
