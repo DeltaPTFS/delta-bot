@@ -2912,6 +2912,199 @@ async def rr_handle(bot, payload, adding):
         log.warning("Reaction-role event failed: %s", exc)
 
 
+
+# ── Leave of absence (LOA) ───────────────────────────────────────────────────
+# Review records live in the bot's own Discord messages; pending buttons can
+# be handled after a restart without relying on Render's ephemeral filesystem.
+LOA_REVIEW_CHANNEL_ID = 1539005101941850274
+LOA_REVIEW_ROLE_ID = 1539005297417519205
+LOA_MEMBER_ROLE_ID = 1581844254408310854
+LOA_REQUEST_TITLE = "Leave of Absence Request"
+
+def parse_loa_dates(start_text: str, end_text: str):
+    from datetime import date
+    for value in (start_text, end_text):
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value.strip()):
+            raise ValueError("Use YYYY-MM-DD for both dates (for example, 2027-01-04).")
+    start = date.fromisoformat(start_text.strip())
+    end = date.fromisoformat(end_text.strip())
+    if end < start:
+        raise ValueError("The end date must be on or after the start date.")
+    return start, end
+
+
+class LOAReviewView(discord.ui.View):
+    def __init__(self, *, completed: bool = False):
+        super().__init__(timeout=None)
+        if completed:
+            for item in self.children:
+                item.disabled = True
+
+    async def _review(self, interaction: discord.Interaction, approve: bool) -> None:
+        guild = interaction.guild
+        reviewer = interaction.user
+        message = interaction.message
+        if (
+            guild is None or guild.id != GUILD_ID
+            or interaction.channel_id != LOA_REVIEW_CHANNEL_ID
+            or not isinstance(reviewer, discord.Member)
+            or not any(role.id == LOA_REVIEW_ROLE_ID for role in reviewer.roles)
+        ):
+            await interaction.response.send_message("Only the designated leadership role can review LOA requests.", ephemeral=True)
+            return
+        if message is None or interaction.client.user is None or message.author.id != interaction.client.user.id:
+            await interaction.response.send_message("This is not a valid Delta LOA request.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        # Serialize reviews (including competing approve/deny clicks) and
+        # re-fetch the record before trusting its status.
+        async with interaction.client._loa_review_lock:
+            try:
+                channel = guild.get_channel(LOA_REVIEW_CHANNEL_ID)
+                if not isinstance(channel, discord.TextChannel):
+                    raise ValueError("The designated review channel is unavailable.")
+                fresh = await channel.fetch_message(message.id)
+                if fresh.author.id != interaction.client.user.id or len(fresh.embeds) != 1:
+                    raise ValueError("This is not a valid Delta LOA request.")
+                embed = fresh.embeds[0]
+                fields = {field.name: field.value for field in embed.fields}
+                if embed.title != LOA_REQUEST_TITLE or fields.get("Status") != "Pending":
+                    await interaction.followup.send("This request has already been reviewed or is invalid.", ephemeral=True)
+                    return
+                requester_id = int(fields["Requester ID"])
+                if requester_id == reviewer.id:
+                    await interaction.followup.send("Please have another leadership member review your own request.", ephemeral=True)
+                    return
+                if approve:
+                    role = guild.get_role(LOA_MEMBER_ROLE_ID)
+                    me = guild.me
+                    if (
+                        role is None or me is None or role.managed or role.is_default()
+                        or not me.guild_permissions.manage_roles or role >= me.top_role
+                    ):
+                        await interaction.followup.send(
+                            "I cannot assign the LOA role. Check Manage Roles and the bot's role hierarchy. The request remains pending.",
+                            ephemeral=True,
+                        )
+                        return
+                    member = guild.get_member(requester_id) or await guild.fetch_member(requester_id)
+                    await member.add_roles(role, reason=f"LOA request {fresh.id} approved by {reviewer.id}")
+                status = "Approved" if approve else "Denied"
+                status_index = next(i for i, f in enumerate(embed.fields) if f.name == "Status")
+                embed.set_field_at(status_index, name="Status", value=status, inline=False)
+                embed.add_field(name="Reviewed by", value=f"{reviewer.mention} ({reviewer.id})", inline=False)
+                embed.colour = discord.Colour.green() if approve else discord.Colour(DELTA_RED)
+                try:
+                    await fresh.edit(embed=embed, view=LOAReviewView(completed=True), allowed_mentions=discord.AllowedMentions.none())
+                except discord.HTTPException:
+                    await interaction.followup.send(
+                        "The LOA role was granted, but the review message could not be updated. Retry approval to record it."
+                        if approve else "The review message could not be updated. The request remains pending.",
+                        ephemeral=True,
+                    )
+                    return
+            except (discord.HTTPException, ValueError, KeyError):
+                log.exception("LOA review failed for message %s", message.id)
+                await interaction.followup.send("The review could not be completed. Check the request and bot permissions; no review status was changed.", ephemeral=True)
+                return
+        try:
+            requester = interaction.client.get_user(requester_id) or await interaction.client.fetch_user(requester_id)
+            notice = discord.Embed(
+                title=f"Leave of Absence {status}",
+                description=f"Your request from {fields['Start date']} through {fields['End date']} has been **{status.lower()}**.",
+                color=DELTA_BLUE if approve else DELTA_RED,
+            )
+            notice.set_footer(text=FOOTER_TEXT)
+            if approve:
+                notice.add_field(name="LOA status", value="Your LOA role has been granted.", inline=False)
+            await requester.send(embed=notice, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            log.info("LOA decision DM could not be delivered to %s", requester_id)
+        await interaction.followup.send(
+            f"LOA request {status.lower()}." + (" The LOA role was granted." if approve else ""),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Accept", style=discord.ButtonStyle.success, custom_id="delta:loa:accept:v1")
+    async def accept(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._review(interaction, True)
+
+    @discord.ui.button(label="Deny", style=discord.ButtonStyle.danger, custom_id="delta:loa:deny:v1")
+    async def deny(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._review(interaction, False)
+
+
+class LOARequestModal(discord.ui.Modal, title="Delta Air Lines | LOA Request"):
+    start_date = discord.ui.TextInput(label="Start date (YYYY-MM-DD)", placeholder="2027-01-04", min_length=10, max_length=10)
+    end_date = discord.ui.TextInput(label="End date (YYYY-MM-DD)", placeholder="2027-01-11", min_length=10, max_length=10)
+    reason = discord.ui.TextInput(label="Reason for leave", placeholder="Briefly explain your requested leave. Avoid sensitive personal details.", style=discord.TextStyle.paragraph, min_length=1, max_length=1000)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        if guild is None or guild.id != GUILD_ID or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message("Use /loa in the Delta main server.", ephemeral=True)
+            return
+        try:
+            start, end = parse_loa_dates(str(self.start_date), str(self.end_date))
+            reason = str(self.reason).strip()
+            if not reason:
+                raise ValueError("Please provide a reason.")
+        except ValueError as exc:
+            await interaction.response.send_message(f"Invalid LOA request: {exc} Run /loa to try again.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        channel = guild.get_channel(LOA_REVIEW_CHANNEL_ID)
+        leadership = guild.get_role(LOA_REVIEW_ROLE_ID)
+        me = guild.me
+        if (
+            not isinstance(channel, discord.TextChannel) or leadership is None or me is None
+            or channel.permissions_for(guild.default_role).view_channel
+            or not channel.permissions_for(leadership).view_channel
+        ):
+            await interaction.followup.send("The private leadership review channel is unavailable or not restricted. Please contact Ownership; your reason has not been posted.", ephemeral=True)
+            return
+        permissions = channel.permissions_for(me)
+        if not (permissions.send_messages and permissions.embed_links and permissions.read_message_history) or not (leadership.mentionable or permissions.mention_everyone):
+            await interaction.followup.send("The bot cannot post or ping leadership in the review channel. Please contact Ownership; no request was submitted.", ephemeral=True)
+            return
+        embed = discord.Embed(title=LOA_REQUEST_TITLE, description="Leadership review required.", color=DELTA_BLUE, timestamp=discord.utils.utcnow())
+        embed.add_field(name="Requester", value=interaction.user.mention, inline=False)
+        embed.add_field(name="Requester ID", value=str(interaction.user.id), inline=False)
+        embed.add_field(name="Start date", value=start.isoformat(), inline=True)
+        embed.add_field(name="End date", value=end.isoformat(), inline=True)
+        embed.add_field(name="Reason", value=reason, inline=False)
+        embed.add_field(name="Status", value="Pending", inline=False)
+        embed.set_footer(text=FOOTER_TEXT)
+        try:
+            # Explicitly route the requested LOA notification to the designated
+            # transcript/update channel; use the multi-embed argument so the
+            # legacy ticket-only single-embed filter does not swallow it.
+            message = await channel.send(
+                content=leadership.mention, embeds=[embed], view=LOAReviewView(),
+                allowed_mentions=discord.AllowedMentions(everyone=False, roles=[leadership], users=False, replied_user=False),
+            )
+            if message is None:
+                raise RuntimeError("LOA notification was filtered")
+        except (discord.HTTPException, RuntimeError):
+            log.exception("Unable to submit LOA request for %s", interaction.user.id)
+            await interaction.followup.send("Your request could not be sent. Please try again or contact Ownership.", ephemeral=True)
+            return
+        await interaction.followup.send("Your leave of absence request has been submitted to Leadership for review. You'll receive a DM when a decision is made if your DMs are open.", ephemeral=True)
+
+
+def register_loa(bot):
+    bot._loa_review_lock = asyncio.Lock()
+    bot.add_view(LOAReviewView())
+
+    @bot.tree.command(name="loa", description="Request a leave of absence using a popup form.")
+    @app_commands.guild_only()
+    async def loa(interaction: discord.Interaction):
+        if interaction.guild_id != GUILD_ID:
+            await interaction.response.send_message("Use /loa in the Delta main server.", ephemeral=True)
+            return
+        await interaction.response.send_modal(LOARequestModal())
+
+
 class DeltaBot(commands.Bot):
     def __init__(self) -> None:
         super().__init__(
@@ -2941,6 +3134,7 @@ class DeltaBot(commands.Bot):
         self.add_view(TicketActionView())
         self.add_view(ServerAssistancePanelView(self))
         register_commands(self.tree)
+        register_loa(self)
         register_reaction_roles(self)
         self.raid_guard.register_exception_command(self.tree)
         # Extensions must be registered before copy_global_to, not during sync.
