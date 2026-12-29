@@ -2918,8 +2918,18 @@ async def rr_handle(bot, payload, adding):
 LOA_REVIEW_CHANNEL_ID = 1539005101941850274
 LOA_REVIEW_ROLE_ID = 1539005297417519205
 LOA_MEMBER_ROLE_ID = 1581844254408310854
+LOA_ELIGIBLE_ROLE_IDS = frozenset({1539005030189891684, 1539016506216812567})
+LOA_ACCESS_DENIED = "Only members with an eligible crew role may use LOA requests or status."
 LOA_REQUEST_TITLE = "Leave of Absence Request"
 LOA_TITLES = {LOA_REQUEST_TITLE, "Leave of Absence Extension", "Leave of Absence End Request"}
+
+
+def loa_eligible(member):
+    return isinstance(member, discord.Member) and any(role.id in LOA_ELIGIBLE_ROLE_IDS for role in member.roles)
+
+
+def loa_has_access(interaction):
+    return interaction.guild_id == GUILD_ID and loa_eligible(interaction.user)
 
 
 def loa_parse_date(value: str):
@@ -3089,6 +3099,8 @@ class LOAReviewView(discord.ui.View):
                     ):
                         raise ValueError("I cannot manage the LOA role. Check the bot's role hierarchy and Manage Roles permission.")
                     member = await guild.fetch_member(requester_id)
+                    if not loa_eligible(member):
+                        raise ValueError("The requester no longer holds an eligible LOA role.")
                     # Reject stale changes when the approved leave was replaced.
                     if action != "Request":
                         base_id = str(active[0].id) if active else "0"
@@ -3166,6 +3178,9 @@ async def loa_submit(interaction, action, reason, start=None, end=None):
     if guild is None or guild.id != GUILD_ID or not isinstance(interaction.user, discord.Member):
         await interaction.response.send_message("Use /loa in the Delta main server.", ephemeral=True)
         return
+    if not loa_has_access(interaction):
+        await interaction.response.send_message(LOA_ACCESS_DENIED, ephemeral=True)
+        return
     if not reason or len(reason) > 1000:
         await interaction.response.send_message("Enter a reason between 1 and 1000 characters.", ephemeral=True)
         return
@@ -3179,6 +3194,8 @@ async def loa_submit(interaction, action, reason, start=None, end=None):
             if pending:
                 raise ValueError("You already have a pending LOA request. Use /loa status to view or withdraw it.")
             member = await guild.fetch_member(interaction.user.id)
+            if not loa_eligible(member):
+                raise ValueError(LOA_ACCESS_DENIED)
             has_role = any(role.id == LOA_MEMBER_ROLE_ID for role in member.roles)
             if action == "Request":
                 if has_role:
@@ -3274,6 +3291,9 @@ class LOAStatusView(discord.ui.View):
         if interaction.guild_id != GUILD_ID or interaction.user.id != self.owner_id:
             await interaction.response.send_message("This is not your LOA status panel.", ephemeral=True)
             return False
+        if not loa_has_access(interaction):
+            await interaction.response.send_message(LOA_ACCESS_DENIED, ephemeral=True)
+            return False
         return True
 
     @discord.ui.button(label="Request LOA", style=discord.ButtonStyle.primary)
@@ -3293,6 +3313,9 @@ class LOAStatusView(discord.ui.View):
         await interaction.response.defer(ephemeral=True, thinking=True)
         async with interaction.client._loa_review_lock:
             try:
+                member = await interaction.guild.fetch_member(interaction.user.id)
+                if not loa_eligible(member):
+                    raise ValueError(LOA_ACCESS_DENIED)
                 channel, _, _ = loa_review_channel(interaction.guild)
                 pending, _, _ = await loa_state(channel, interaction.client.user.id, interaction.user.id)
                 if pending is None or pending[0].id != self.pending_id:
@@ -3320,12 +3343,17 @@ async def loa_show_status(interaction):
     if interaction.guild_id != GUILD_ID or not isinstance(interaction.user, discord.Member):
         await interaction.response.send_message("Use /loa status in the Delta main server.", ephemeral=True)
         return
+    if not loa_has_access(interaction):
+        await interaction.response.send_message(LOA_ACCESS_DENIED, ephemeral=True)
+        return
     await interaction.response.defer(ephemeral=True, thinking=True)
     try:
         async with interaction.client._loa_review_lock:
             channel, _, _ = loa_review_channel(interaction.guild)
             state = await loa_state(channel, interaction.client.user.id, interaction.user.id)
             member = await interaction.guild.fetch_member(interaction.user.id)
+            if not loa_eligible(member):
+                raise ValueError(LOA_ACCESS_DENIED)
             has_role = any(role.id == LOA_MEMBER_ROLE_ID for role in member.roles)
             embed = loa_status_embed(member, state)
             view = LOAStatusView(member.id, state, has_role)
@@ -3345,6 +3373,9 @@ def register_loa(bot):
     async def request(interaction: discord.Interaction):
         if interaction.guild_id != GUILD_ID:
             await interaction.response.send_message("Use /loa request in the Delta main server.", ephemeral=True)
+            return
+        if not loa_has_access(interaction):
+            await interaction.response.send_message(LOA_ACCESS_DENIED, ephemeral=True)
             return
         await interaction.response.send_modal(LOARequestModal())
 
