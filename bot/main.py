@@ -3265,6 +3265,8 @@ class DeltaBot(commands.Bot):
 
     async def _moderate_lounge_message(self, message: discord.Message) -> bool:
         """Delete configured offensive language in #lounge and record the action."""
+        if self.raid_guard.enforcement_exempt(message.author.id):
+            return False
         if not isinstance(message.channel, discord.TextChannel) or not self._is_lounge(message.channel):
             return False
         blocked_term = find_blocked_term(message.content)
