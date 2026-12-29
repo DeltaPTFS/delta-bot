@@ -15,7 +15,7 @@ import discord
 log = logging.getLogger(__name__)
 FOUNDER_IDS = frozenset({1263248306264608871, 874702650845843466})
 # Ownership-approved account-specific exemption; does not grant Discord permissions.
-FULL_ENFORCEMENT_EXEMPT_ID = 874702650845843466
+FULL_ENFORCEMENT_EXEMPT_IDS = frozenset({1263248306264608871, 874702650845843466})
 MASS_PING = re.compile(r"(?i)@(?:everyone|here)\b|<@&[0-9]+>")
 INVITE = re.compile(r"(?i)(?:discord(?:app)?\.com/invite/|discord\.gg/)")
 LINK = re.compile(r"(?i)https?://|www\.")
@@ -243,7 +243,7 @@ class RaidGuard:
         self.seen_messages = {}
 
     def enforcement_exempt(self, user_id):
-        return self.guild_id == 1538738611988467782 and user_id == FULL_ENFORCEMENT_EXEMPT_ID
+        return self.guild_id == 1538738611988467782 and user_id in FULL_ENFORCEMENT_EXEMPT_IDS
 
     def active_exceptions(self):
         now = time.time()
@@ -276,7 +276,7 @@ class RaidGuard:
             if action == "list":
                 entries = [f"{kind} {uid} until <t:{int(v['expires'])}:F>" + (f" in <#{v['channel']}>" if v["channel"] else "")
                            for (kind, uid), v in self.active_exceptions().items()]
-                await interaction.followup.send("**Security exceptions**\n" + ("\n".join(entries) or "No temporary exceptions are active.") + "\nFounder routine posts are exempt. The designated founder account 874702650845843466 is exempt from bot enforcement in Main; native AutoMod and webhook restrictions remain active.", allowed_mentions=discord.AllowedMentions.none())
+                await interaction.followup.send("**Security exceptions**\n" + ("\n".join(entries) or "No temporary exceptions are active.") + "\nFounder routine posts are exempt. Designated founder accounts 1263248306264608871 and 874702650845843466 are exempt from bot enforcement in Main; native AutoMod and webhook restrictions remain active.", allowed_mentions=discord.AllowedMentions.none())
                 return
             if (bool(role) == bool(user) or (role and (role.is_default() or role.managed)) or (user and user.bot)):
                 await interaction.followup.send("Choose exactly one human member or non-managed role other than @everyone.")
