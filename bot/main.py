@@ -3715,6 +3715,40 @@ class DeltaBot(commands.Bot):
             return channel.id == LOUNGE_CHANNEL_ID
         return isinstance(channel, discord.TextChannel) and channel.name.casefold() == "lounge"
 
+    def _skip_server_message_log(self, channel_id: int) -> bool:
+        """Never re-log the log channels or their threads."""
+        if channel_id in {SERVER_LOG_CHANNEL_ID, TRANSCRIPT_CHANNEL_ID}:
+            return True
+        channel = self.get_channel(channel_id)
+        parent = getattr(channel, "parent", None)
+        return any(
+            getattr(item, "id", None) in {SERVER_LOG_CHANNEL_ID, TRANSCRIPT_CHANNEL_ID}
+            or getattr(item, "name", "").casefold() == "server-logs"
+            for item in (channel, parent) if item is not None
+        )
+
+    def _can_log_message_content(self, channel_id: int) -> bool:
+        """Avoid copying restricted-channel conversations to a broader audience."""
+        channel = self.get_channel(channel_id)
+        if channel is None:
+            return False
+        if isinstance(channel, discord.Thread):
+            if channel.is_private() or channel.parent is None:
+                return False
+            channel = channel.parent
+        return channel.permissions_for(channel.guild.default_role).view_channel
+
+    def _message_log_content(self, message: discord.Message) -> str:
+        if not self._can_log_message_content(message.channel.id):
+            return "*(restricted channel — content not copied)*"
+        text = safe_log_text(message.content, 1100)
+        if message.attachments:
+            names = ", ".join(attachment.filename for attachment in message.attachments)
+            text += f"\n**Attachments ({len(message.attachments)}):** {safe_log_text(names, 500)}"
+        if message.embeds:
+            text += f"\n**Embeds:** {len(message.embeds)}"
+        return text
+
     async def _send_server_log(
         self,
         title: str,
@@ -3825,29 +3859,53 @@ class DeltaBot(commands.Bot):
                                     color=DELTA_RED if any(x in action for x in ('delete','kick','ban','prune')) else DELTA_BLUE)
 
     async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
-        if payload.guild_id != GUILD_ID:
+        if payload.guild_id != GUILD_ID or self._skip_server_message_log(payload.channel_id):
             return
         await self._send_server_log("Messages Bulk Deleted",
             f"**Channel:** <#{payload.channel_id}>\n**Count:** {len(payload.message_ids)}\n"
+            f"**Cached messages:** {len(payload.cached_messages)}\n"
             + "**Message IDs:** " + ", ".join(str(x) for x in sorted(payload.message_ids))[:3000],
             color=DELTA_RED)
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
-        if payload.guild_id != GUILD_ID or payload.cached_message is not None or "content" not in payload.data:
+        if (
+            payload.guild_id != GUILD_ID
+            or payload.cached_message is not None
+            or self._skip_server_message_log(payload.channel_id)
+            or not any(field in payload.data for field in ("content", "attachments"))
+        ):
             return
         channel = self.get_channel(payload.channel_id)
+        author = payload.data.get("author") or {}
         if channel is not None and hasattr(channel, "fetch_message"):
             try:
                 edited = await channel.fetch_message(payload.message_id)
                 if await self.raid_guard.inspect(edited):
                     return
+                if edited.author.bot:
+                    return
+                author = {"id": edited.author.id, "bot": False}
             except discord.HTTPException:
                 pass
-        if payload.data.get("author", {}).get("bot"):
+        if author.get("bot"):
             return
-        await self._send_server_log("Message Edited (uncached)",
+        content = "*(not included in event)*"
+        if self._can_log_message_content(payload.channel_id):
+            if "content" in payload.data:
+                content = safe_log_text(payload.data["content"] or "", 1100)
+            if "attachments" in payload.data:
+                content += f"\n**Attachments:** {len(payload.data['attachments'] or [])}"
+        else:
+            content = "*(restricted channel — content not copied)*"
+        author_id = author.get("id")
+        member = f"<@{author_id}> (`{author_id}`)" if author_id else "Unknown"
+        await self._send_server_log(
+            "Message Edited (uncached)",
+            f"**Member:** {member}\n"
             f"**Channel:** <#{payload.channel_id}>\n**Message ID:** `{payload.message_id}`\n"
-            f"**Before:** Unavailable\n**After:** {safe_log_text(payload.data['content'] or '')}")
+            f"**Before:** Unavailable (not cached)\n**After:** {content}\n"
+            f"[Jump to message](https://discord.com/channels/{payload.guild_id}/{payload.channel_id}/{payload.message_id})",
+        )
 
     async def on_automod_action(self, execution: discord.AutoModAction) -> None:
         if execution.guild_id != GUILD_ID:
@@ -3859,12 +3917,22 @@ class DeltaBot(commands.Bot):
             color=DELTA_RED)
 
     async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState) -> None:
-        if member.guild.id != GUILD_ID or before.channel == after.channel:
+        if member.guild.id != GUILD_ID:
             return
-        await self._send_server_log("Voice Channel Changed",
-            f"**Member:** {member.mention} (`{member.id}`)\n"
-            f"**From:** {before.channel.mention if before.channel else 'Disconnected'}\n"
-            f"**To:** {after.channel.mention if after.channel else 'Disconnected'}")
+        changes = []
+        if before.channel != after.channel:
+            changes.extend([
+                f"**From:** {before.channel.mention if before.channel else 'Disconnected'}",
+                f"**To:** {after.channel.mention if after.channel else 'Disconnected'}",
+            ])
+        for label, field in (("Server mute", "mute"), ("Server deafen", "deaf")):
+            if getattr(before, field) != getattr(after, field):
+                changes.append(f"**{label}:** {'Enabled' if getattr(after, field) else 'Disabled'}")
+        if changes:
+            await self._send_server_log(
+                "Voice Channel Changed" if before.channel != after.channel else "Voice Moderation Changed",
+                f"**Member:** {member.mention} (`{member.id}`)\n" + "\n".join(changes),
+            )
 
     async def on_member_join(self, member: discord.Member) -> None:
         if member.guild.id == GUILD_ID:
@@ -3931,8 +3999,11 @@ class DeltaBot(commands.Bot):
         if (
             before.guild is None
             or before.guild.id != GUILD_ID
-            or before.channel.id in {SERVER_LOG_CHANNEL_ID, TRANSCRIPT_CHANNEL_ID}
-            or before.content == after.content
+            or self._skip_server_message_log(before.channel.id)
+            or (
+                before.content == after.content
+                and [a.id for a in before.attachments] == [a.id for a in after.attachments]
+            )
         ):
             return
         if await self.raid_guard.inspect(after):
@@ -3945,8 +4016,9 @@ class DeltaBot(commands.Bot):
             "Message Edited",
             f"**Member:** {after.author} (`{after.author.id}`)\n"
             f"**Channel:** {after.channel.mention}\n"
-            f"**Before:** {safe_log_text(before.content)}\n"
-            f"**After:** {safe_log_text(after.content)}\n"
+            f"**Message ID:** `{after.id}`\n"
+            f"**Before:** {self._message_log_content(before)}\n"
+            f"**After:** {self._message_log_content(after)}\n"
             f"[Jump to message]({after.jump_url})",
         )
 
@@ -3954,19 +4026,21 @@ class DeltaBot(commands.Bot):
         if message.id in self._automod_deletions:
             self._automod_deletions.discard(message.id)
             return
-        if message.guild is None or message.guild.id != GUILD_ID or message.channel.id in {SERVER_LOG_CHANNEL_ID, TRANSCRIPT_CHANNEL_ID}:
+        if message.guild is None or message.guild.id != GUILD_ID or self._skip_server_message_log(message.channel.id):
             return
         await self._send_server_log(
             "Message Deleted",
             f"**Member:** {message.author} (`{message.author.id}`)\n"
             f"**Channel:** {message.channel.mention}\n"
-            f"**Message:** {safe_log_text(message.content)}",
+            f"**Message ID:** `{message.id}`\n"
+            f"**Message:** {self._message_log_content(message)}\n"
+            "**Deleted by:** Check moderation audit log; gateway does not identify the deleter.",
             color=DELTA_RED,
         )
 
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
         """Record uncached deletions that do not produce on_message_delete."""
-        if payload.cached_message is not None or payload.guild_id != GUILD_ID or payload.channel_id in {SERVER_LOG_CHANNEL_ID, TRANSCRIPT_CHANNEL_ID}:
+        if payload.cached_message is not None or payload.guild_id != GUILD_ID or self._skip_server_message_log(payload.channel_id):
             return
         if payload.message_id in self._automod_deletions:
             self._automod_deletions.discard(payload.message_id)
