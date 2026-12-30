@@ -1,7 +1,7 @@
 """Extra runtime controls for Delta HelpDesk tickets.
 
 Loaded from config.py after the base config is imported. This module keeps the
-server-log channel ticket-only and adds ticket reply controls without touching
+separate transcript archive ticket-only and adds ticket reply controls without touching
 main.py's command registration directly.
 """
 
@@ -586,7 +586,15 @@ else:
                 description = embed.description or ""
                 ticket_related = title.startswith("Ticket") or "**Ticket" in description or "ticket" in description.casefold()
                 release_update = "Delta HelpDesk — Update" in title or "HelpDesk Version" in title or "Deployment ID:" in description
-                if not ticket_related and not release_update:
+                # Private #server-logs supports server-wide events. Only a
+                # separate transcript archive retains the legacy ticket filter.
+                from config import GUILD_ID, SERVER_LOG_CHANNEL_ID
+                is_server_log = (
+                    self.guild.id == GUILD_ID
+                    and not self.permissions_for(self.guild.default_role).view_channel
+                    and (self.name.casefold() == "server-logs" or self.id == SERVER_LOG_CHANNEL_ID)
+                )
+                if not is_server_log and not ticket_related and not release_update:
                     return None
 
             result = await _previous_channel_send(self, *args, **kwargs)
