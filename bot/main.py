@@ -2918,8 +2918,8 @@ async def rr_handle(bot, payload, adding):
 LOA_REVIEW_CHANNEL_ID = 1539005101941850274
 LOA_REVIEW_ROLE_ID = 1539005297417519205
 LOA_MEMBER_ROLE_ID = 1581844254408310854
-LOA_ELIGIBLE_ROLE_IDS = frozenset({1539005030189891684, 1539016506216812567})
-LOA_ACCESS_DENIED = "Only members with an eligible crew role may use LOA requests or status."
+LOA_ELIGIBLE_ROLE_IDS = frozenset({1539005030189891684, 1539016506216812567, LOA_REVIEW_ROLE_ID})
+LOA_ACCESS_DENIED = "Only founders and members with an eligible crew role may use LOA requests or status."
 LOA_REQUEST_TITLE = "Leave of Absence Request"
 LOA_TITLES = {LOA_REQUEST_TITLE, "Leave of Absence Extension", "Leave of Absence End Request"}
 
@@ -3052,6 +3052,23 @@ async def loa_state(channel, bot_id, user_id):
     return pending, active, latest
 
 
+def loa_feedback(title, description, *, state="error", fields=()):
+    """Consistent private Delta-branded feedback for LOA interactions."""
+    styles = {
+        "error": (XMARK_EMOJI, DELTA_RED),
+        "success": (CHECKMARK_EMOJI, DELTA_BLUE),
+        "pending": ("<:BArrow:1540951845147639809>", DELTA_BLUE),
+        "denied": (XMARK_EMOJI, DELTA_RED),
+    }
+    icon, color = styles[state]
+    embed = discord.Embed(title=f"{icon}  {title}", description=description, color=color)
+    embed.set_author(name="Delta Air Lines | Leave of Absence")
+    for name, value in fields:
+        embed.add_field(name=name, value=value, inline=False)
+    embed.set_footer(text=FOOTER_TEXT)
+    return embed
+
+
 def loa_status_embed(member, state):
     pending, active, latest = state
     has_role = any(role.id == LOA_MEMBER_ROLE_ID for role in member.roles)
@@ -3061,7 +3078,7 @@ def loa_status_embed(member, state):
         status = "Active LOA" if not end or end > loa_now() else "End time reached – automatic role removal pending"
     else:
         status = "Not on LOA"
-    embed = discord.Embed(title="Delta Air Lines | LOA Status", description=f"**{status}**", color=DELTA_BLUE)
+    embed = loa_feedback("LOA Status", f"{member.mention}\n**{status}**", state="pending" if pending else "success")
     if has_role:
         embed.add_field(name="Start date", value=loa_date_display(start), inline=False)
         embed.add_field(name="Approved end date", value=loa_date_display(end, end=True), inline=False)
@@ -3250,10 +3267,10 @@ class LOAReviewView(discord.ui.View):
             or not isinstance(reviewer, discord.Member)
             or not any(role.id == LOA_REVIEW_ROLE_ID for role in reviewer.roles)
         ):
-            await interaction.response.send_message("Only members with the Founders role may approve or deny LOA requests.", ephemeral=True)
+            await interaction.response.send_message(embed=loa_feedback("LOA Request Unavailable", "Only members with the Founders role may approve or deny LOA requests."), ephemeral=True)
             return
         if message is None or interaction.client.user is None or message.author.id != interaction.client.user.id:
-            await interaction.response.send_message("This is not a valid Delta LOA request.", ephemeral=True)
+            await interaction.response.send_message(embed=loa_feedback("LOA Request Unavailable", "This is not a valid Delta LOA request."), ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         async with interaction.client._loa_review_lock:
@@ -3262,16 +3279,13 @@ class LOAReviewView(discord.ui.View):
                 fresh = await channel.fetch_message(message.id)
                 fields = loa_fields(fresh, interaction.client.user.id)
                 if fields is None or fields.get("Status") != "Pending":
-                    await interaction.followup.send("This request has already been reviewed or is invalid.", ephemeral=True)
+                    await interaction.followup.send(embed=loa_feedback("LOA Request Unavailable", "This request has already been reviewed or is invalid."), ephemeral=True)
                     return
                 requester_id = int(fields["Requester ID"])
-                if requester_id == reviewer.id:
-                    await interaction.followup.send("Another founder must review your own request.", ephemeral=True)
-                    return
                 action = fields["Action"]
                 pending, active, _ = await loa_state(channel, interaction.client.user.id, requester_id)
                 if pending is None or pending[0].id != fresh.id:
-                    await interaction.followup.send("This request has been superseded by another request. Review the latest request instead.", ephemeral=True)
+                    await interaction.followup.send(embed=loa_feedback("LOA Request Unavailable", "This request has been superseded by another request. Review the latest request instead."), ephemeral=True)
                     return
                 if approve:
                     role, me = guild.get_role(LOA_MEMBER_ROLE_ID), guild.me
@@ -3310,6 +3324,9 @@ class LOAReviewView(discord.ui.View):
                 status_index = next(i for i, f in enumerate(embed.fields) if f.name == "Status")
                 embed.set_field_at(status_index, name="Status", value=status, inline=False)
                 embed.add_field(name="Reviewed by", value=f"{reviewer.mention} ({reviewer.id})", inline=False)
+                if requester_id == reviewer.id:
+                    embed.add_field(name="Review type", value="Founder self-review", inline=False)
+                embed.description = "Founder decision recorded."
                 embed.colour = discord.Colour.green() if approve else discord.Colour(DELTA_RED)
                 # Update old requests' plain date fields too.
                 for i, field in enumerate(embed.fields):
@@ -3326,28 +3343,34 @@ class LOAReviewView(discord.ui.View):
                             loa_schedule_expiration(interaction.client, guild, requester_id, fresh.id, loa_record_date(fields.get("End date"), end=True))
                 except discord.HTTPException:
                     await interaction.followup.send(
-                        "The decision could not be recorded. If the role was changed, retry the same approval to finalize the record.",
+                        embed=loa_feedback("LOA Review Incomplete", "The decision could not be recorded. If the role was changed, retry the same approval to finalize the record."),
                         ephemeral=True,
                     )
                     return
             except ValueError as exc:
-                await interaction.followup.send(f"{exc} The request remains pending.", ephemeral=True)
+                await interaction.followup.send(embed=loa_feedback("LOA Request Unavailable", f"{exc} The request remains pending."), ephemeral=True)
                 return
             except (discord.HTTPException, KeyError):
                 log.exception("LOA review failed for message %s", message.id)
-                await interaction.followup.send("The review could not be completed. Check bot permissions and retry; the request remains pending.", ephemeral=True)
+                await interaction.followup.send(embed=loa_feedback("LOA Request Unavailable", "The review could not be completed. Check bot permissions and retry; the request remains pending."), ephemeral=True)
                 return
-        outcome = {"Request": "Your LOA role has been granted." if approve else "Your LOA request was denied.",
-                   "Extension": "Your approved end date has been updated." if approve else "Your previous approved end date is unchanged.",
-                   "End": "Your LOA role has been removed." if approve else "Your LOA remains active."}[action]
-        dm_status = " Official LOA decision notice delivered."
+        outcome = {"Request": "The requester’s LOA role has been granted." if approve else "The LOA request was denied.",
+                   "Extension": "The approved return time has been updated." if approve else "The previous approved return time is unchanged.",
+                   "End": "The requester’s LOA role has been removed." if approve else "The approved LOA is unchanged."}[action]
+        dm_status = "Delivered to the requester."
         try:
             requester = interaction.client.get_user(requester_id) or await interaction.client.fetch_user(requester_id)
             await loa_send_notice(requester, fields, status)
         except discord.HTTPException:
             log.info("LOA decision DM could not be delivered to %s", requester_id)
-            dm_status = " DM could not be delivered; ask the member to enable DMs and use /loa notify to resend the decision."
-        await interaction.followup.send(f"LOA {action.lower()} {status.lower()}. {outcome}{dm_status}", ephemeral=True)
+            dm_status = "Delivery failed. Ask the member to enable DMs, then use `/loa notify` to resend."
+        review_title = {"Request": "LOA Request", "Extension": "LOA Extension", "End": "LOA End Request"}[action]
+        await interaction.followup.send(
+            embed=loa_feedback(f"{review_title} {status}", outcome, state="success" if approve else "denied",
+                               fields=(("Requester", f"<@{requester_id}>"), ("Decision DM", dm_status),
+                                       ("Reviewed by", reviewer.mention + (" • Self-review" if requester_id == reviewer.id else "")))),
+            ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     @discord.ui.button(label="Accept", style=discord.ButtonStyle.success, custom_id="delta:loa:accept:v1")
     async def accept(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -3361,13 +3384,13 @@ class LOAReviewView(discord.ui.View):
 async def loa_submit(interaction, action, reason, start=None, end=None):
     guild = interaction.guild
     if guild is None or guild.id != GUILD_ID or not isinstance(interaction.user, discord.Member):
-        await interaction.response.send_message("Use /loa in the Delta main server.", ephemeral=True)
+        await interaction.response.send_message(embed=loa_feedback("LOA Request Unavailable", "Use /loa in the Delta main server."), ephemeral=True)
         return
     if not loa_has_access(interaction):
-        await interaction.response.send_message(LOA_ACCESS_DENIED, ephemeral=True)
+        await interaction.response.send_message(embed=loa_feedback("LOA Request Unavailable", LOA_ACCESS_DENIED), ephemeral=True)
         return
     if not reason or len(reason) > 1000:
-        await interaction.response.send_message("Enter a reason between 1 and 1000 characters.", ephemeral=True)
+        await interaction.response.send_message(embed=loa_feedback("LOA Request Unavailable", "Enter a reason between 1 and 1000 characters."), ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True, thinking=True)
     async with interaction.client._loa_review_lock:
@@ -3419,13 +3442,25 @@ async def loa_submit(interaction, action, reason, start=None, end=None):
             if message is None:
                 raise RuntimeError("LOA notification was filtered")
         except ValueError as exc:
-            await interaction.followup.send(str(exc), ephemeral=True)
+            await interaction.followup.send(embed=loa_feedback("LOA Request Unavailable", str(exc)), ephemeral=True)
             return
         except (discord.HTTPException, RuntimeError):
             log.exception("Unable to submit LOA %s for %s", action, interaction.user.id)
-            await interaction.followup.send("Your request could not be sent. Please try again or contact Ownership.", ephemeral=True)
+            await interaction.followup.send(embed=loa_feedback("LOA Request Unavailable", "Your request could not be sent. Please try again or contact Ownership."), ephemeral=True)
             return
-    await interaction.followup.send(f"Your LOA {action.lower()} request has been sent to the founders. Check /loa status for the decision.", ephemeral=True)
+    details = [("Requester", interaction.user.mention)]
+    if action != "End":
+        if start is not None:
+            details.append(("Start date", loa_date_display(start)))
+        details.append(("Requested return", loa_date_display(end, end=True)))
+    details.append(("Status", "**Pending founder review**"))
+    await interaction.followup.send(
+        embed=loa_feedback(f"{title} Submitted",
+                           f"Your request has been sent to the founders. Use `/loa status` to view its progress.\n[View your submitted request]({message.jump_url})" if any(role.id == LOA_REVIEW_ROLE_ID for role in interaction.user.roles) else
+                           "Your request has been sent to the founders. Use `/loa status` to view its progress.",
+                           state="pending", fields=details),
+        ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+    )
 
 
 class LOARequestModal(discord.ui.Modal, title="Delta Air Lines | LOA Request"):
@@ -3438,7 +3473,7 @@ class LOARequestModal(discord.ui.Modal, title="Delta Air Lines | LOA Request"):
         try:
             start, end = parse_loa_dates(str(self.start_date), str(self.end_date), str(self.end_time))
         except ValueError as exc:
-            await interaction.response.send_message(f"{exc} Run /loa request to try again.", ephemeral=True)
+            await interaction.response.send_message(embed=loa_feedback("LOA Request Unavailable", f"{exc} Run /loa request to try again."), ephemeral=True)
             return
         await loa_submit(interaction, "Request", str(self.reason).strip(), start, end)
 
@@ -3452,7 +3487,7 @@ class LOAExtensionModal(discord.ui.Modal, title="Delta Air Lines | LOA Extension
         try:
             end = loa_parse_end(str(self.end_date), str(self.end_time))
         except ValueError as exc:
-            await interaction.response.send_message(str(exc), ephemeral=True)
+            await interaction.response.send_message(embed=loa_feedback("LOA Request Unavailable", str(exc)), ephemeral=True)
             return
         await loa_submit(interaction, "Extension", str(self.reason).strip(), end=end)
 
@@ -3476,10 +3511,10 @@ class LOAStatusView(discord.ui.View):
 
     async def interaction_check(self, interaction: discord.Interaction):
         if interaction.guild_id != GUILD_ID or interaction.user.id != self.owner_id:
-            await interaction.response.send_message("This is not your LOA status panel.", ephemeral=True)
+            await interaction.response.send_message(embed=loa_feedback("LOA Request Unavailable", "This is not your LOA status panel."), ephemeral=True)
             return False
         if not loa_has_access(interaction):
-            await interaction.response.send_message(LOA_ACCESS_DENIED, ephemeral=True)
+            await interaction.response.send_message(embed=loa_feedback("LOA Request Unavailable", LOA_ACCESS_DENIED), ephemeral=True)
             return False
         return True
 
@@ -3514,12 +3549,12 @@ class LOAStatusView(discord.ui.View):
                 embed.colour = discord.Colour(0x95A5A6)
                 await message.edit(embed=embed, view=LOAReviewView(completed=True), allowed_mentions=discord.AllowedMentions.none())
             except ValueError as exc:
-                await interaction.followup.send(str(exc), ephemeral=True)
+                await interaction.followup.send(embed=loa_feedback("LOA Request Unavailable", str(exc)), ephemeral=True)
                 return
             except discord.HTTPException:
-                await interaction.followup.send("Unable to withdraw the request. Try again.", ephemeral=True)
+                await interaction.followup.send(embed=loa_feedback("LOA Request Unavailable", "Unable to withdraw the request. Try again."), ephemeral=True)
                 return
-        await interaction.followup.send("Your pending request was withdrawn. Your approved LOA, if any, is unchanged. Use /loa status to refresh.", ephemeral=True)
+        await interaction.followup.send(embed=loa_feedback("LOA Request Withdrawn", "Your pending request has been withdrawn. Any previously approved LOA is unchanged. Use `/loa status` to refresh.", state="success"), ephemeral=True)
 
     @discord.ui.button(label="Refresh", style=discord.ButtonStyle.secondary, row=1)
     async def refresh(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -3528,10 +3563,10 @@ class LOAStatusView(discord.ui.View):
 
 async def loa_show_status(interaction):
     if interaction.guild_id != GUILD_ID or not isinstance(interaction.user, discord.Member):
-        await interaction.response.send_message("Use /loa status in the Delta main server.", ephemeral=True)
+        await interaction.response.send_message(embed=loa_feedback("LOA Request Unavailable", "Use /loa status in the Delta main server."), ephemeral=True)
         return
     if not loa_has_access(interaction):
-        await interaction.response.send_message(LOA_ACCESS_DENIED, ephemeral=True)
+        await interaction.response.send_message(embed=loa_feedback("LOA Request Unavailable", LOA_ACCESS_DENIED), ephemeral=True)
         return
     await interaction.response.defer(ephemeral=True, thinking=True)
     try:
@@ -3546,9 +3581,9 @@ async def loa_show_status(interaction):
             view = LOAStatusView(member.id, state, has_role)
         await interaction.followup.send(embed=embed, view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
     except ValueError as exc:
-        await interaction.followup.send(str(exc), ephemeral=True)
+        await interaction.followup.send(embed=loa_feedback("LOA Request Unavailable", str(exc)), ephemeral=True)
     except discord.HTTPException:
-        await interaction.followup.send("Could not retrieve your LOA status. Please try again.", ephemeral=True)
+        await interaction.followup.send(embed=loa_feedback("LOA Request Unavailable", "Could not retrieve your LOA status. Please try again."), ephemeral=True)
 
 
 def register_loa(bot):
@@ -3561,10 +3596,10 @@ def register_loa(bot):
     @group.command(name="request", description="Request leave of absence using a popup form.")
     async def request(interaction: discord.Interaction):
         if interaction.guild_id != GUILD_ID:
-            await interaction.response.send_message("Use /loa request in the Delta main server.", ephemeral=True)
+            await interaction.response.send_message(embed=loa_feedback("LOA Request Unavailable", "Use /loa request in the Delta main server."), ephemeral=True)
             return
         if not loa_has_access(interaction):
-            await interaction.response.send_message(LOA_ACCESS_DENIED, ephemeral=True)
+            await interaction.response.send_message(embed=loa_feedback("LOA Request Unavailable", LOA_ACCESS_DENIED), ephemeral=True)
             return
         await interaction.response.send_modal(LOARequestModal())
 
@@ -3577,7 +3612,7 @@ def register_loa(bot):
     async def notify(interaction: discord.Interaction, user: discord.Member):
         if (interaction.guild_id != GUILD_ID or not isinstance(interaction.user, discord.Member)
                 or not any(role.id == LOA_REVIEW_ROLE_ID for role in interaction.user.roles)):
-            await interaction.response.send_message("Only members with the Founders role may send LOA notices.", ephemeral=True)
+            await interaction.response.send_message(embed=loa_feedback("LOA Request Unavailable", "Only members with the Founders role may send LOA notices."), ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
@@ -3591,12 +3626,15 @@ def register_loa(bot):
                 end = loa_record_date(fields.get("End date"), end=True)
                 current = any(role.id == LOA_MEMBER_ROLE_ID for role in member.roles) and end is not None and end > loa_now()
                 await loa_send_notice(member, fields, status, current=current)
-            await interaction.followup.send(f"Official LOA decision ({status}) delivered to {user.mention}.", ephemeral=True,
-                                            allowed_mentions=discord.AllowedMentions.none())
+            await interaction.followup.send(
+                embed=loa_feedback("LOA Notification Delivered", "The official LOA decision has been successfully sent via direct message.",
+                                   state="success", fields=(("Recipient", user.mention), ("Decision", f"**{status}**"))),
+                ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+            )
         except ValueError as exc:
-            await interaction.followup.send(str(exc), ephemeral=True)
+            await interaction.followup.send(embed=loa_feedback("LOA Request Unavailable", str(exc)), ephemeral=True)
         except discord.HTTPException:
-            await interaction.followup.send("The LOA notice could not be delivered. Check the member's DM settings and try again.", ephemeral=True)
+            await interaction.followup.send(embed=loa_feedback("LOA Request Unavailable", "The LOA notice could not be delivered. Check the member's DM settings and try again."), ephemeral=True)
 
     bot.tree.add_command(group)
 
