@@ -2942,32 +2942,60 @@ def loa_parse_date(value: str):
         raise ValueError("Enter a valid calendar date.") from exc
 
 
-def parse_loa_dates(start_text: str, end_text: str):
-    start, end = loa_parse_date(start_text), loa_parse_date(end_text)
+def loa_parse_end(date_text: str, time_text: str):
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+    date = loa_parse_date(date_text)
+    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", time_text.strip()):
+        raise ValueError("Enter an end time in 24-hour Eastern Time (HH:MM), e.g. 17:30.")
+    clock = datetime.strptime(time_text.strip(), "%H:%M").time()
+    local = datetime.combine(date, clock)
+    zone = ZoneInfo("America/New_York")
+    candidates = {local.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc)
+                  for fold in (0, 1)
+                  if local.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc).astimezone(zone).replace(tzinfo=None) == local}
+    if len(candidates) != 1:
+        raise ValueError("That Eastern Time is skipped or ambiguous during a daylight-saving change. Choose another time.")
+    return candidates.pop()
+
+
+def loa_legacy_datetime(value, *, end=False):
+    from datetime import time, timezone
+    from zoneinfo import ZoneInfo
+    clock = time(23, 59, 59) if end else time.min
+    return datetime.combine(value, clock, tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc)
+
+
+def parse_loa_dates(start_text: str, end_text: str, end_time: str):
+    start = loa_legacy_datetime(loa_parse_date(start_text))
+    end = loa_parse_end(end_text, end_time)
     if end < start:
-        raise ValueError("The end date must be on or after the start date.")
+        raise ValueError("The end time must be on or after the start date.")
     return start, end
 
 
-def loa_today():
-    from zoneinfo import ZoneInfo
-    return datetime.now(ZoneInfo("America/New_York")).date()
+def loa_now():
+    from datetime import timezone
+    return datetime.now(timezone.utc)
 
 
 def loa_date_display(value, *, end=False):
-    from datetime import time
     from zoneinfo import ZoneInfo
     if value is None:
         return "Not recorded"
-    clock = time(23, 59, 59) if end else time.min
-    stamp = int(datetime.combine(value, clock, tzinfo=ZoneInfo("America/New_York")).timestamp())
-    return f"<t:{stamp}:F> • <t:{stamp}:R>\n`{value.isoformat()}` (ET)"
+    stamp = int(value.timestamp())
+    local = value.astimezone(ZoneInfo("America/New_York"))
+    return f"<t:{stamp}:F> • <t:{stamp}:R>\n`{local:%Y-%m-%d %H:%M:%S}` (ET)"
 
 
-def loa_record_date(value):
-    # Support both old ISO-only fields and new Discord timestamp fields.
+def loa_record_date(value, *, end=False):
+    # Existing approvals contain Discord timestamps; keep their exact time.
+    from datetime import timezone
+    match = re.search(r"<t:(\d+)(?::[A-Za-z])?>", value or "")
+    if match:
+        return datetime.fromtimestamp(int(match.group(1)), tz=timezone.utc)
     match = re.search(r"\d{4}-\d{2}-\d{2}", value or "")
-    return loa_parse_date(match.group()) if match else None
+    return loa_legacy_datetime(loa_parse_date(match.group()), end=end) if match else None
 
 
 def loa_fields(message, bot_id, user_id=None):
@@ -3017,10 +3045,10 @@ async def loa_state(channel, bot_id, user_id):
             latest = record
         if fields.get("Status") == "Pending" and pending is None:
             pending = record
-        if fields.get("Status") == "Approved":
+        if fields.get("Status") in {"Approved", "Expired"}:
             approved = record
             break
-    active = approved if approved and approved[1]["Action"] != "End" else None
+    active = approved if approved and approved[1]["Action"] != "End" and approved[1]["Status"] == "Approved" else None
     return pending, active, latest
 
 
@@ -3028,9 +3056,9 @@ def loa_status_embed(member, state):
     pending, active, latest = state
     has_role = any(role.id == LOA_MEMBER_ROLE_ID for role in member.roles)
     start = loa_record_date(active[1].get("Start date")) if active else None
-    end = loa_record_date(active[1].get("End date")) if active else None
+    end = loa_record_date(active[1].get("End date"), end=True) if active else None
     if has_role:
-        status = "Active LOA" if not end or end >= loa_today() else "Past approved end date – request to end leave"
+        status = "Active LOA" if not end or end > loa_now() else "End time reached – automatic role removal pending"
     else:
         status = "Not on LOA"
     embed = discord.Embed(title="Delta Air Lines | LOA Status", description=f"**{status}**", color=DELTA_BLUE)
@@ -3038,19 +3066,128 @@ def loa_status_embed(member, state):
         embed.add_field(name="Start date", value=loa_date_display(start), inline=False)
         embed.add_field(name="Approved end date", value=loa_date_display(end, end=True), inline=False)
         if end:
-            days = (end - loa_today()).days
-            embed.add_field(name="Time remaining", value=f"{days} calendar day(s) until your end date" if days > 0 else ("Ends today" if days == 0 else f"End date passed {abs(days)} day(s) ago"), inline=False)
+            embed.add_field(name="Scheduled return", value=f"<t:{int(end.timestamp())}:R>", inline=False)
     if pending:
         fields = pending[1]
         embed.add_field(name="Pending request", value=f"{fields['Action']} • awaiting founder review", inline=False)
         if fields["Action"] != "End":
-            embed.add_field(name="Requested end date", value=loa_date_display(loa_record_date(fields.get("End date")), end=True), inline=False)
+            embed.add_field(name="Requested end date", value=loa_date_display(loa_record_date(fields.get("End date"), end=True), end=True), inline=False)
     elif latest:
         embed.add_field(name="Latest decision", value=f"{latest[1]['Action']} • {latest[1].get('Status', 'Unknown')}", inline=False)
     if has_role and not active:
         embed.add_field(name="Note", value="Your LOA role is active, but no approved dates were found. You can request to end your leave. Contact a founder to reconcile your dates.", inline=False)
     embed.set_footer(text=FOOTER_TEXT)
     return embed
+
+
+async def loa_send_notice(member, fields):
+    notice = discord.Embed(
+        title="Delta Air Lines | Official Leave of Absence",
+        description=(f"Dear {member.mention},\n\nYour Leave of Absence has been officially approved. "
+                     "You are excused from active duties for the approved period. Please observe the following restrictions."),
+        color=DELTA_BLUE,
+    )
+    notice.add_field(name="Approved start", value=loa_date_display(loa_record_date(fields.get("Start date"))), inline=False)
+    notice.add_field(name="Approved return", value=loa_date_display(loa_record_date(fields.get("End date"), end=True)), inline=False)
+    notice.add_field(name="Limitations during LOA", value=(
+        "• **Monthly quota:** May be adjusted or waived for an extended LOA where applicable, subject to leadership review.\n"
+        "• **Ticket handling:** Do not claim, respond to, or manage staff tickets.\n"
+        "• **Events:** Do not participate in or staff official events while on LOA."
+    ), inline=False)
+    notice.add_field(name="Returning to duty", value="Your LOA role will be removed automatically at the approved return time. If you require additional leave, submit an extension through /loa status before your return.", inline=False)
+    notice.set_footer(text=FOOTER_TEXT)
+    await member.send(embed=notice, allowed_mentions=discord.AllowedMentions.none())
+
+
+def loa_cancel_expiration(bot, user_id):
+    task = bot._loa_expirations.pop(user_id, None)
+    if task is not None and not task.done():
+        task.cancel()
+
+
+def loa_schedule_expiration(bot, guild, user_id, record_id, end):
+    if end is None:
+        return
+    loa_cancel_expiration(bot, user_id)
+
+    async def expire():
+        try:
+            while True:
+                delay = (end - loa_now()).total_seconds()
+                if delay > 0:
+                    await asyncio.sleep(min(delay, 3600))
+                    continue
+                try:
+                    async with bot._loa_review_lock:
+                        channel, _, _ = loa_review_channel(guild)
+                        _, active, _ = await loa_state(channel, bot.user.id, user_id)
+                        if not active or active[0].id != record_id:
+                            return
+                        message, fields = active
+                        approved_end = loa_record_date(fields.get("End date"), end=True)
+                        if approved_end is None or approved_end != end:
+                            return
+                        role = guild.get_role(LOA_MEMBER_ROLE_ID)
+                        if role is None:
+                            raise ValueError("LOA role unavailable")
+                        try:
+                            member = await guild.fetch_member(user_id)
+                        except discord.NotFound:
+                            member = None
+                        if member is not None and role in member.roles:
+                            await member.remove_roles(role, reason=f"Approved LOA expired; request {record_id}")
+                        embed = message.embeds[0]
+                        idx = next(i for i, field in enumerate(embed.fields) if field.name == "Status")
+                        embed.set_field_at(idx, name="Status", value="Expired", inline=False)
+                        embed.add_field(name="Automatically ended", value=f"<t:{int(loa_now().timestamp())}:F>", inline=False)
+                        embed.colour = discord.Colour(0x95A5A6)
+                        await message.edit(embed=embed, view=LOAReviewView(completed=True), allowed_mentions=discord.AllowedMentions.none())
+                        log.info("LOA automatically expired for %s (record %s)", user_id, record_id)
+                    return
+                except (discord.HTTPException, ValueError):
+                    log.exception("Could not expire LOA for %s; retrying in 30 seconds", user_id)
+                    await asyncio.sleep(30)
+        finally:
+            if bot._loa_expirations.get(user_id) is asyncio.current_task():
+                bot._loa_expirations.pop(user_id, None)
+
+    bot._loa_expirations[user_id] = asyncio.create_task(expire())
+
+
+async def loa_restore_expirations(bot, guild):
+    """Restore exact deadlines from the durable review channel after startup."""
+    while not bot.is_closed():
+        try:
+            async with bot._loa_review_lock:
+                channel, _, _ = loa_review_channel(guild)
+                role = guild.get_role(LOA_MEMBER_ROLE_ID)
+                if role is None:
+                    raise ValueError("LOA role unavailable")
+                # Members intent is enabled. Ensure the cache is complete after reconnect.
+                if not guild.chunked:
+                    await guild.chunk(cache=True)
+                remaining = {member.id for member in role.members}
+                if not remaining:
+                    return
+                async for message in channel.history(limit=None):
+                    fields = loa_fields(message, bot.user.id)
+                    if not fields:
+                        continue
+                    user_id = int(fields["Requester ID"])
+                    if user_id not in remaining or fields.get("Status") not in {"Approved", "Expired"}:
+                        continue
+                    remaining.remove(user_id)
+                    if fields.get("Status") == "Approved" and fields["Action"] != "End":
+                        end = loa_record_date(fields.get("End date"), end=True)
+                        loa_schedule_expiration(bot, guild, user_id, message.id, end)
+                    if not remaining:
+                        break
+                if remaining:
+                    log.warning("LOA role has no matching approved record for %d member(s)", len(remaining))
+            return
+        except (discord.HTTPException, ValueError, asyncio.TimeoutError):
+            log.exception("Could not restore LOA expiration timers; retrying in 30 seconds")
+            await asyncio.sleep(30)
 
 
 class LOAReviewView(discord.ui.View):
@@ -3107,9 +3244,9 @@ class LOAReviewView(discord.ui.View):
                         if fields.get("Base record ID") != base_id:
                             raise ValueError("The approved LOA has changed. Ask the member to submit a new request.")
                     if action == "Extension":
-                        old_end = loa_record_date(active[1].get("End date")) if active else None
-                        new_end = loa_record_date(fields.get("End date"))
-                        if old_end is None or new_end is None or new_end <= old_end or new_end < loa_today():
+                        old_end = loa_record_date(active[1].get("End date"), end=True) if active else None
+                        new_end = loa_record_date(fields.get("End date"), end=True)
+                        if old_end is None or old_end <= loa_now() or new_end is None or new_end <= old_end or new_end <= loa_now():
                             raise ValueError("The extension date is no longer valid. Ask the member for a new request.")
                         if role not in member.roles:
                             raise ValueError("The member is no longer on LOA. Ask them to submit a new request.")
@@ -3119,8 +3256,8 @@ class LOAReviewView(discord.ui.View):
                     else:
                         if active and role in member.roles:
                             raise ValueError("The member already has an approved LOA. Use an extension request instead.")
-                        end = loa_record_date(fields.get("End date"))
-                        if end is None or end < loa_today():
+                        end = loa_record_date(fields.get("End date"), end=True)
+                        if end is None or end <= loa_now():
                             raise ValueError("The requested leave period has ended. Ask for a new request.")
                         await member.add_roles(role, reason=f"LOA approved by founder {reviewer.id}; request {fresh.id}")
                 status = "Approved" if approve else "Denied"
@@ -3132,11 +3269,16 @@ class LOAReviewView(discord.ui.View):
                 # Update old requests' plain date fields too.
                 for i, field in enumerate(embed.fields):
                     if field.name in {"Start date", "End date", "Previous end date"}:
-                        date = loa_record_date(field.value)
+                        date = loa_record_date(field.value, end=field.name != "Start date")
                         if date is not None:
                             embed.set_field_at(i, name=field.name, value=loa_date_display(date, end=field.name != "Start date"), inline=False)
                 try:
                     await fresh.edit(embed=embed, view=LOAReviewView(completed=True), allowed_mentions=discord.AllowedMentions.none())
+                    if approve:
+                        if action == "End":
+                            loa_cancel_expiration(interaction.client, requester_id)
+                        else:
+                            loa_schedule_expiration(interaction.client, guild, requester_id, fresh.id, loa_record_date(fields.get("End date"), end=True))
                 except discord.HTTPException:
                     await interaction.followup.send(
                         "The decision could not be recorded. If the role was changed, retry the same approval to finalize the record.",
@@ -3153,16 +3295,21 @@ class LOAReviewView(discord.ui.View):
         outcome = {"Request": "Your LOA role has been granted." if approve else "Your LOA request was denied.",
                    "Extension": "Your approved end date has been updated." if approve else "Your previous approved end date is unchanged.",
                    "End": "Your LOA role has been removed." if approve else "Your LOA remains active."}[action]
+        dm_status = " Official LOA notice delivered." if approve and action != "End" else ""
         try:
             requester = interaction.client.get_user(requester_id) or await interaction.client.fetch_user(requester_id)
-            notice = discord.Embed(title=f"Leave of Absence {action} | {status}", description=outcome, color=DELTA_BLUE if approve else DELTA_RED)
-            if action != "End":
-                notice.add_field(name="Requested end date", value=loa_date_display(loa_record_date(fields.get("End date")), end=True), inline=False)
-            notice.set_footer(text=FOOTER_TEXT)
-            await requester.send(embed=notice, allowed_mentions=discord.AllowedMentions.none())
+            if approve and action != "End":
+                await loa_send_notice(requester, fields)
+            else:
+                notice = discord.Embed(title=f"Leave of Absence {action} | {status}", description=outcome, color=DELTA_BLUE if approve else DELTA_RED)
+                if action != "End":
+                    notice.add_field(name="Requested end date", value=loa_date_display(loa_record_date(fields.get("End date"), end=True), end=True), inline=False)
+                notice.set_footer(text=FOOTER_TEXT)
+                await requester.send(embed=notice, allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             log.info("LOA decision DM could not be delivered to %s", requester_id)
-        await interaction.followup.send(f"LOA {action.lower()} {status.lower()}. {outcome}", ephemeral=True)
+            dm_status = " DM could not be delivered; ask the member to enable DMs and use /loa notify for active leave."
+        await interaction.followup.send(f"LOA {action.lower()} {status.lower()}. {outcome}{dm_status}", ephemeral=True)
 
     @discord.ui.button(label="Accept", style=discord.ButtonStyle.success, custom_id="delta:loa:accept:v1")
     async def accept(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -3200,20 +3347,20 @@ async def loa_submit(interaction, action, reason, start=None, end=None):
             if action == "Request":
                 if has_role:
                     raise ValueError("You are already on LOA. Use /loa status to request an extension or end it.")
-                if end is None or start is None or end < start or end < loa_today():
+                if end is None or start is None or end < start or end <= loa_now():
                     raise ValueError("The end date must be on or after the start date and cannot be in the past.")
             else:
                 if not has_role:
                     raise ValueError("You do not currently have the LOA role.")
                 start = loa_record_date(active[1].get("Start date")) if active else None
-                current_end = loa_record_date(active[1].get("End date")) if active else None
+                current_end = loa_record_date(active[1].get("End date"), end=True) if active else None
                 if action == "Extension":
                     if current_end is None:
                         raise ValueError("No approved end date is recorded. Contact a founder to reconcile your LOA.")
-                    if end is None or end <= current_end or end < loa_today():
+                    if end is None or end <= current_end or end <= loa_now():
                         raise ValueError("The new end date must be after your currently approved end date and cannot be in the past.")
                 else:
-                    end = loa_today()
+                    end = loa_now()
             title = {"Request": LOA_REQUEST_TITLE, "Extension": "Leave of Absence Extension", "End": "Leave of Absence End Request"}[action]
             embed = discord.Embed(title=title, description="Founder review required.", color=DELTA_BLUE, timestamp=discord.utils.utcnow())
             embed.add_field(name="Requester", value=interaction.user.mention, inline=False)
@@ -3246,11 +3393,12 @@ async def loa_submit(interaction, action, reason, start=None, end=None):
 class LOARequestModal(discord.ui.Modal, title="Delta Air Lines | LOA Request"):
     start_date = discord.ui.TextInput(label="Start date (YYYY-MM-DD)", placeholder="2027-01-04", min_length=10, max_length=10)
     end_date = discord.ui.TextInput(label="End date (YYYY-MM-DD)", placeholder="2027-01-11", min_length=10, max_length=10)
+    end_time = discord.ui.TextInput(label="End time (ET, HH:MM, 24-hour)", placeholder="17:30", min_length=5, max_length=5)
     reason = discord.ui.TextInput(label="Reason for leave", placeholder="Briefly explain your requested leave.", style=discord.TextStyle.paragraph, min_length=1, max_length=1000)
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            start, end = parse_loa_dates(str(self.start_date), str(self.end_date))
+            start, end = parse_loa_dates(str(self.start_date), str(self.end_date), str(self.end_time))
         except ValueError as exc:
             await interaction.response.send_message(f"{exc} Run /loa request to try again.", ephemeral=True)
             return
@@ -3259,11 +3407,12 @@ class LOARequestModal(discord.ui.Modal, title="Delta Air Lines | LOA Request"):
 
 class LOAExtensionModal(discord.ui.Modal, title="Delta Air Lines | LOA Extension"):
     end_date = discord.ui.TextInput(label="New end date (YYYY-MM-DD)", placeholder="2027-01-18", min_length=10, max_length=10)
+    end_time = discord.ui.TextInput(label="New end time (ET, HH:MM)", placeholder="17:30", min_length=5, max_length=5)
     reason = discord.ui.TextInput(label="Reason for extension", style=discord.TextStyle.paragraph, min_length=1, max_length=1000)
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            end = loa_parse_date(str(self.end_date))
+            end = loa_parse_end(str(self.end_date), str(self.end_time))
         except ValueError as exc:
             await interaction.response.send_message(str(exc), ephemeral=True)
             return
@@ -3366,6 +3515,8 @@ async def loa_show_status(interaction):
 
 def register_loa(bot):
     bot._loa_review_lock = asyncio.Lock()
+    bot._loa_expirations = {}
+    bot._loa_restore_task = None
     bot.add_view(LOAReviewView())
     group = app_commands.Group(name="loa", description="Request and manage your leave of absence.")
 
@@ -3382,6 +3533,32 @@ def register_loa(bot):
     @group.command(name="status", description="View your LOA, request more time, or request to end it.")
     async def status(interaction: discord.Interaction):
         await loa_show_status(interaction)
+
+    @group.command(name="notify", description="Founders: send the formal LOA notice to an approved member.")
+    @app_commands.describe(user="Member who is currently on approved LOA")
+    async def notify(interaction: discord.Interaction, user: discord.Member):
+        if (interaction.guild_id != GUILD_ID or not isinstance(interaction.user, discord.Member)
+                or not any(role.id == LOA_REVIEW_ROLE_ID for role in interaction.user.roles)):
+            await interaction.response.send_message("Only members with the Founders role may send LOA notices.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            async with bot._loa_review_lock:
+                channel, _, _ = loa_review_channel(interaction.guild)
+                member = await interaction.guild.fetch_member(user.id)
+                _, active, _ = await loa_state(channel, bot.user.id, user.id)
+                if not active or not any(role.id == LOA_MEMBER_ROLE_ID for role in member.roles):
+                    raise ValueError("That member does not have an active, approved LOA.")
+                end = loa_record_date(active[1].get("End date"), end=True)
+                if end is None or end <= loa_now():
+                    raise ValueError("That member's approved LOA has no future end time.")
+                await loa_send_notice(member, active[1])
+            await interaction.followup.send(f"Official LOA notice delivered to {user.mention}.", ephemeral=True,
+                                            allowed_mentions=discord.AllowedMentions.none())
+        except ValueError as exc:
+            await interaction.followup.send(str(exc), ephemeral=True)
+        except discord.HTTPException:
+            await interaction.followup.send("The LOA notice could not be delivered. Check the member's DM settings and try again.", ephemeral=True)
 
     bot.tree.add_command(group)
 
@@ -3518,6 +3695,8 @@ class DeltaBot(commands.Bot):
         authorized_guild = self.get_guild(GUILD_ID)
         self._validate_startup_configuration(authorized_guild)
         if authorized_guild is not None:
+            if self._loa_restore_task is None or self._loa_restore_task.done():
+                self._loa_restore_task = asyncio.create_task(loa_restore_expirations(self, authorized_guild))
             category = authorized_guild.get_channel(TICKET_CATEGORY_ID)
             if isinstance(category, discord.CategoryChannel):
                 for channel in category.text_channels:
