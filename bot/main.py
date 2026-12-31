@@ -3080,23 +3080,68 @@ def loa_status_embed(member, state):
     return embed
 
 
-async def loa_send_notice(member, fields):
-    notice = discord.Embed(
-        title="Delta Air Lines | Official Leave of Absence",
-        description=(f"Dear {member.mention},\n\nYour Leave of Absence has been officially approved. "
-                     "You are excused from active duties for the approved period. Please observe the following restrictions."),
-        color=DELTA_BLUE,
+def loa_notice_text(member, fields, status, *, current=None):
+    """Shared Delta-format message for both automatic and manual decision DMs."""
+    action = fields.get("Action", "Request")
+    topic = {"Request": "Leave of Absence", "Extension": "LOA Extension", "End": "LOA End Request"}[action]
+    approved = status in {"Approved", "Expired"}
+    ended = status == "Expired" or (approved and action != "End" and current is False)
+    label = "Approved" if approved else "Denied"
+    header = (
+        f"## <:DeltaLogo:1540927958116601980> {topic} | {label} <:SkyTeamLogo:1540927923618316359>\n"
+        "-# <:Blank:1540951736062312529> <:Connection:1586975578588717116>  1021 N Outer Loop Rd, East Point, GA, 30344.\n\n"
     )
-    notice.add_field(name="Approved start", value=loa_date_display(loa_record_date(fields.get("Start date"))), inline=False)
-    notice.add_field(name="Approved return", value=loa_date_display(loa_record_date(fields.get("End date"), end=True)), inline=False)
-    notice.add_field(name="Limitations during LOA", value=(
-        "• **Monthly quota:** May be adjusted or waived for an extended LOA where applicable, subject to leadership review.\n"
-        "• **Ticket handling:** Do not claim, respond to, or manage staff tickets.\n"
-        "• **Events:** Do not participate in or staff official events while on LOA."
-    ), inline=False)
-    notice.add_field(name="Returning to duty", value="Your LOA role will be removed automatically at the approved return time. If you require additional leave, submit an extension through /loa status before your return.", inline=False)
-    notice.set_footer(text=FOOTER_TEXT)
-    await member.send(embed=notice, allowed_mentions=discord.AllowedMentions.none())
+    arrow = "<:BArrow:1540951845147639809>" if approved else "<:RArrow:1540951788889575504>"
+    greeting = f"> {arrow} **Hello, {member.mention}.** "
+    if approved and action != "End":
+        decision = ("Your Leave of Absence was officially approved; the approved leave is no longer active."
+                    if ended else
+                    ("Your Leave of Absence extension has been officially approved. Your approved return time has been updated."
+                     if action == "Extension" else
+                     "Your Leave of Absence has been officially approved. You are now officially on LOA."))
+    elif approved:
+        decision = "Your request to end your Leave of Absence has been officially approved. You are authorized to return to your regular duties."
+    else:
+        decision = {"Request": "Your Leave of Absence request has been reviewed and officially denied. You are not excused from your regular responsibilities by this request.",
+                    "Extension": "Your Leave of Absence extension has been reviewed and officially denied. This decision does not change your previously approved return time.",
+                    "End": "Your request to end your Leave of Absence has been reviewed and officially denied. This decision does not change your previously approved return time."}[action]
+    lines = [header + greeting + f"**{decision}**"]
+    if action != "End":
+        start = loa_record_date(fields.get("Start date"))
+        end = loa_record_date(fields.get("End date"), end=True)
+        date_label = "Approved" if approved else "Requested"
+        if start:
+            lines.append(f"> **{date_label} start:** <t:{int(start.timestamp())}:F>")
+        if end:
+            lines.append(f"> **{date_label} return:** <t:{int(end.timestamp())}:F> (<t:{int(end.timestamp())}:R>)")
+    if approved and action != "End" and not ended:
+        lines.append(
+            "> <:RArrow:1540951788889575504> **Limitations during your LOA:**\n"
+            "> • **Monthly Quota:** May be adjusted or waived for an extended leave, if applicable and subject to leadership review.\n"
+            "> • **Ticket Handling:** You may not claim, respond to, or manage staff tickets.\n"
+            "> • **Events:** You may not participate in or staff official events."
+        )
+        lines.append("> <:BArrow:1540951845147639809> **Returning to Duty:** Your LOA role will be removed automatically at the approved return time. If additional time is required, submit an extension via `/loa status` before your return.")
+    elif not approved:
+        lines.append("> <:BArrow:1540951845147639809> **Please contact Ownership** if you have any questions regarding this decision or need to submit a new request.")
+    lines.append("-# <:WingPinLogo:1540927847709802607> **Keep Climbing, Delta Air Lines.**")
+    return "\n\n".join(lines)
+
+
+async def loa_send_notice(member, fields, status="Approved", *, current=None):
+    await member.send(
+        loa_notice_text(member, fields, status, current=current),
+        allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member], replied_user=False),
+    )
+
+
+async def loa_latest_decision(channel, bot_id, user_id):
+    """Find the most recent decided request, even when a newer request is pending."""
+    async for message in channel.history(limit=None):
+        fields = loa_fields(message, bot_id, user_id)
+        if fields and fields.get("Status") in {"Approved", "Denied", "Expired"}:
+            return fields
+    return None
 
 
 def loa_cancel_expiration(bot, user_id):
@@ -3295,20 +3340,13 @@ class LOAReviewView(discord.ui.View):
         outcome = {"Request": "Your LOA role has been granted." if approve else "Your LOA request was denied.",
                    "Extension": "Your approved end date has been updated." if approve else "Your previous approved end date is unchanged.",
                    "End": "Your LOA role has been removed." if approve else "Your LOA remains active."}[action]
-        dm_status = " Official LOA notice delivered." if approve and action != "End" else ""
+        dm_status = " Official LOA decision notice delivered."
         try:
             requester = interaction.client.get_user(requester_id) or await interaction.client.fetch_user(requester_id)
-            if approve and action != "End":
-                await loa_send_notice(requester, fields)
-            else:
-                notice = discord.Embed(title=f"Leave of Absence {action} | {status}", description=outcome, color=DELTA_BLUE if approve else DELTA_RED)
-                if action != "End":
-                    notice.add_field(name="Requested end date", value=loa_date_display(loa_record_date(fields.get("End date"), end=True), end=True), inline=False)
-                notice.set_footer(text=FOOTER_TEXT)
-                await requester.send(embed=notice, allowed_mentions=discord.AllowedMentions.none())
+            await loa_send_notice(requester, fields, status)
         except discord.HTTPException:
             log.info("LOA decision DM could not be delivered to %s", requester_id)
-            dm_status = " DM could not be delivered; ask the member to enable DMs and use /loa notify for active leave."
+            dm_status = " DM could not be delivered; ask the member to enable DMs and use /loa notify to resend the decision."
         await interaction.followup.send(f"LOA {action.lower()} {status.lower()}. {outcome}{dm_status}", ephemeral=True)
 
     @discord.ui.button(label="Accept", style=discord.ButtonStyle.success, custom_id="delta:loa:accept:v1")
@@ -3534,8 +3572,8 @@ def register_loa(bot):
     async def status(interaction: discord.Interaction):
         await loa_show_status(interaction)
 
-    @group.command(name="notify", description="Founders: send the formal LOA notice to an approved member.")
-    @app_commands.describe(user="Member who is currently on approved LOA")
+    @group.command(name="notify", description="Founders: resend a member’s latest approved or denied LOA decision.")
+    @app_commands.describe(user="Member whose latest LOA decision should be sent")
     async def notify(interaction: discord.Interaction, user: discord.Member):
         if (interaction.guild_id != GUILD_ID or not isinstance(interaction.user, discord.Member)
                 or not any(role.id == LOA_REVIEW_ROLE_ID for role in interaction.user.roles)):
@@ -3546,14 +3584,14 @@ def register_loa(bot):
             async with bot._loa_review_lock:
                 channel, _, _ = loa_review_channel(interaction.guild)
                 member = await interaction.guild.fetch_member(user.id)
-                _, active, _ = await loa_state(channel, bot.user.id, user.id)
-                if not active or not any(role.id == LOA_MEMBER_ROLE_ID for role in member.roles):
-                    raise ValueError("That member does not have an active, approved LOA.")
-                end = loa_record_date(active[1].get("End date"), end=True)
-                if end is None or end <= loa_now():
-                    raise ValueError("That member's approved LOA has no future end time.")
-                await loa_send_notice(member, active[1])
-            await interaction.followup.send(f"Official LOA notice delivered to {user.mention}.", ephemeral=True,
+                fields = await loa_latest_decision(channel, bot.user.id, user.id)
+                if not fields:
+                    raise ValueError("No approved or denied LOA decision was found for that member.")
+                status = fields["Status"]
+                end = loa_record_date(fields.get("End date"), end=True)
+                current = any(role.id == LOA_MEMBER_ROLE_ID for role in member.roles) and end is not None and end > loa_now()
+                await loa_send_notice(member, fields, status, current=current)
+            await interaction.followup.send(f"Official LOA decision ({status}) delivered to {user.mention}.", ephemeral=True,
                                             allowed_mentions=discord.AllowedMentions.none())
         except ValueError as exc:
             await interaction.followup.send(str(exc), ephemeral=True)
