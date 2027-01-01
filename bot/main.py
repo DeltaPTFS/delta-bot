@@ -318,6 +318,8 @@ def is_admin(member: discord.Member) -> bool:
 
 def ticket_access_role_ids(category_key: str) -> set[int]:
     """Return the only roles granted access when a ticket channel is created."""
+    if category_key == "partnership_requests":
+        return {ADMIN_ROLE_ID}  # Founders only; no general staff or executive override.
     configured_role_id = TICKET_CONFIG[category_key]["role_id"]
     if category_key == "careers":
         return {configured_role_id, *EXECUTIVE_TICKET_ROLE_IDS}
@@ -626,6 +628,34 @@ def is_ticket_channel(channel: discord.TextChannel) -> bool:
     )
 
 
+def is_partnership_ticket(channel) -> bool:
+    if isinstance(channel, discord.Thread):
+        channel = channel.parent
+    return isinstance(channel, discord.TextChannel) and (
+        get_topic_value(channel.topic or "", DM_TICKET_CATEGORY_MARKER) == "partnership_requests"
+        or (is_ticket_channel(channel) and channel.name.startswith("partnership-"))
+    )
+
+
+def can_access_partnership(member, channel) -> bool:
+    return not is_partnership_ticket(channel) or (isinstance(member, discord.Member) and is_admin(member))
+
+
+def partnership_overwrites(guild):
+    founders = guild.get_role(ADMIN_ROLE_ID)
+    if founders is None or guild.me is None:
+        raise ValueError("Founder role or bot member is missing; partnership access cannot be secured.")
+    return {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                             read_message_history=True, manage_channels=True,
+                                             manage_permissions=True, manage_messages=True),
+        founders: discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                             read_message_history=True, manage_channels=True,
+                                             manage_permissions=True, manage_messages=True),
+    }
+
+
 def toggle_ticket_claim(topic: str, member_id: int) -> tuple[str, bool]:
     """Return the next claim topic and whether this action is an unclaim.
 
@@ -663,8 +693,7 @@ async def create_dm_ticket_channel(
             read_message_history=True,
         ),
     }
-    # Careers retains its existing restrictions plus CEO and COO access.
-    # Both executive roles can handle every category.
+    # Partnership tickets are restricted to Founders; executives retain other categories.
     for role_id in ticket_access_role_ids(category_key):
         role = guild.get_role(role_id)
         if role is None:
@@ -677,6 +706,8 @@ async def create_dm_ticket_channel(
             manage_permissions=True,
             manage_messages=True,
         )
+    if category_key == "partnership_requests":
+        overwrites = partnership_overwrites(guild)
     channel = await guild.create_text_channel(
         name=channel_name,
         category=category,  # type: ignore[arg-type]
@@ -691,6 +722,8 @@ async def create_dm_ticket_channel(
 
 
 def can_close_ticket(member: discord.Member, channel: discord.TextChannel) -> bool:
+    if is_partnership_ticket(channel):
+        return is_admin(member)
     return is_staff(member) or is_admin(member) or get_ticket_owner_id(channel) == member.id
 
 
@@ -872,17 +905,14 @@ async def open_dm_ticket(
         category_key=category_key,
         prefix=cfg["prefix"],
     )
-    mention_ids = [cfg["role_id"], *sorted(EXECUTIVE_TICKET_ROLE_IDS)]
+    mention_ids = [ADMIN_ROLE_ID] if category_key == "partnership_requests" else [cfg["role_id"], *sorted(EXECUTIVE_TICKET_ROLE_IDS)]
     mentions = [
         role.mention
         for role_id in dict.fromkeys(mention_ids)
         if (role := guild.get_role(role_id)) is not None
     ]
-    if category_key == "partnership_requests":
-        # These must be message-content mentions so Discord actually notifies
-        # Grey R. and Ray C. when a partnership ticket is opened.
-        mentions.extend(["<@1263248306264608871>", "<@874702650845843466>"])
-    await channel.send(" ".join(mentions))
+
+    await channel.send(" ".join(mentions), allowed_mentions=discord.AllowedMentions(everyone=False, roles=True, users=False, replied_user=False))
     embed = _base_embed(
         title=f"{cfg['emoji']}  {cfg['label']} | Private DM Support",
         description=(
@@ -906,7 +936,7 @@ async def open_dm_ticket(
         ])
     elif category_key == "partnership_requests":
         instructions.append(
-            "4. For **partnership requests**, ping <@1263248306264608871> and <@874702650845843466>."
+            "4. **Founders only:** Do not add or share this ticket with non-founders."
         )
     embed.add_field(
         name="Support Instructions",
@@ -980,6 +1010,27 @@ async def _resolve_ticket_close_logs(guild: discord.Guild) -> discord.TextChanne
         return None
 
 
+PARTNERSHIP_ARCHIVE_TOPIC = "Delta private partnership ticket archive"
+PARTNERSHIP_ARCHIVE_LOCK = asyncio.Lock()
+
+
+async def resolve_partnership_archive(guild):
+    """Never attach partnership transcripts to the general server logging channel."""
+    async with PARTNERSHIP_ARCHIVE_LOCK:
+        try:
+            desired = partnership_overwrites(guild)
+            for channel in guild.text_channels:
+                if channel.topic == PARTNERSHIP_ARCHIVE_TOPIC:
+                    if channel.overwrites != desired:
+                        await channel.edit(overwrites=desired, reason="Restrict partnership archive to Founders")
+                    return channel
+            return await guild.create_text_channel("partnership-archive", topic=PARTNERSHIP_ARCHIVE_TOPIC,
+                                                   overwrites=desired, reason="Founder-only partnership transcripts")
+        except (discord.HTTPException, ValueError) as exc:
+            log.error("Private partnership archive unavailable; not posting transcript to general logs: %s", exc)
+            return None
+
+
 async def _archive_ticket(
     channel: discord.TextChannel,
     closer: discord.Member,
@@ -1012,7 +1063,7 @@ async def _archive_ticket(
         transcript_record["filename"] = filename
 
     # Send one closure report and the full transcript attachment to #server-logs.
-    log_channel = await _resolve_ticket_close_logs(guild)
+    log_channel = await resolve_partnership_archive(guild) if is_partnership_ticket(channel) else await _resolve_ticket_close_logs(guild)
     if isinstance(log_channel, discord.TextChannel):
         stars = WING_PIN_EMOJI * rating if rating else "—"
         log_embed = _base_embed(
@@ -1257,6 +1308,9 @@ class CloseReasonModal(discord.ui.Modal, title="Close Ticket — Delta Air Lines
         self._private_response = private_response
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not can_access_partnership(interaction.user, self._channel):
+            await interaction.response.send_message(embed=error_embed("Only Founders may close partnership tickets."), ephemeral=True)
+            return
         reason = self.reason.value.strip()
         if not reason:
             await interaction.response.send_message(embed=error_embed("A reason is required to close the ticket."), ephemeral=True)
@@ -1426,9 +1480,9 @@ class TicketActionView(discord.ui.View):
             )
             return
 
-        if not is_staff(member):
+        if not can_access_partnership(member, channel) or not (is_staff(member) or (is_partnership_ticket(channel) and is_admin(member))):
             await interaction.response.send_message(
-                embed=error_embed("Only support team members can claim tickets."),
+                embed=error_embed("Only authorized support staff or Founders may claim this ticket."),
                 ephemeral=True,
             )
             return
@@ -1821,7 +1875,7 @@ def admin_only() -> app_commands.check:
 def ticket_control_only() -> app_commands.check:
     async def predicate(interaction: discord.Interaction) -> bool:
         member = interaction.user
-        if not isinstance(member, discord.Member) or not can_use_ticket_control(member):
+        if not isinstance(member, discord.Member) or not (can_use_ticket_control(member) or (is_partnership_ticket(interaction.channel) and is_admin(member))):
             return False
         restriction = getattr(interaction.client, "ticket_restrictions", {}).get(member.id)
         if restriction is None:
@@ -2434,6 +2488,8 @@ def register_commands(tree: app_commands.CommandTree) -> None:
         channel: discord.TextChannel,
         member: discord.Member,
     ) -> str:
+        if not can_access_partnership(member, channel):
+            raise ValueError("Only Founders may be added to partnership tickets.")
         if not (is_staff(member) or is_admin(member)):
             raise ValueError("The selected member must have the support or admin role.")
         support_ids = get_ticket_support_ids(channel.topic or "")
@@ -2600,6 +2656,8 @@ def register_commands(tree: app_commands.CommandTree) -> None:
             elif command.value == "remove_support":
                 result = await remove_ticket_support(interaction, channel, member)
             elif command.value == "claim":
+                if not can_access_partnership(member, channel):
+                    raise ValueError("Only Founders may claim partnership tickets.")
                 if not (is_staff(member) or is_admin(member)):
                     raise ValueError("The selected member must have the support or admin role.")
                 topic = set_topic_value(channel.topic or "", DM_TICKET_CLAIM_MARKER, str(member.id))
@@ -2710,8 +2768,13 @@ class DeltaCommandTree(app_commands.CommandTree):
         super().add_command(command, *args, **kwargs)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        """Reject application commands invoked outside the configured server."""
-        return interaction.guild_id == GUILD_ID
+        """Reject unauthorized guilds and non-founder commands in partnership tickets."""
+        if interaction.guild_id != GUILD_ID:
+            return False
+        if not can_access_partnership(interaction.user, interaction.channel):
+            await interaction.response.send_message(embed=error_embed("Only Founders may access partnership tickets."), ephemeral=True)
+            return False
+        return True
 
 
 
@@ -3802,12 +3865,41 @@ class DeltaBot(commands.Bot):
                 )
 
     async def _grant_executive_ticket_access(self, guild: discord.Guild) -> None:
-        """Apply executive access to existing relay channels without changing other overwrites."""
+        """Secure partnership tickets and retain executive access to other tickets."""
         category = guild.get_channel(TICKET_CATEGORY_ID)
         if not isinstance(category, discord.CategoryChannel):
             return
+        secured = failed = 0
         for channel in category.text_channels:
             if not is_ticket_channel(channel):
+                continue
+            if is_partnership_ticket(channel):
+                try:
+                    desired = partnership_overwrites(guild)
+                    topic = channel.topic or ""
+                    assigned = get_ticket_support_ids(topic)
+                    claimant = get_topic_value(topic, DM_TICKET_CLAIM_MARKER)
+                    # Remove old leadership assignments without disturbing founder claims.
+                    member_ids = assigned | ({int(claimant)} if claimant and claimant.isdigit() else set())
+                    allowed = set()
+                    for member_id in member_ids:
+                        member = guild.get_member(member_id)
+                        if member is None:
+                            try:
+                                member = await guild.fetch_member(member_id)
+                            except discord.NotFound:
+                                continue
+                        if is_admin(member):
+                            allowed.add(member_id)
+                    updated = set_ticket_support_ids(topic, assigned & allowed)
+                    if claimant and (not claimant.isdigit() or int(claimant) not in allowed):
+                        updated = set_topic_value(updated, DM_TICKET_CLAIM_MARKER, None)
+                    if channel.overwrites != desired or topic != updated:
+                        await channel.edit(overwrites=desired, topic=updated, reason="Restrict partnership tickets to Founders only")
+                    secured += 1
+                except (discord.HTTPException, ValueError) as exc:
+                    failed += 1
+                    log.error("Could not secure partnership ticket %s: %s", channel.id, exc)
                 continue
             for role_id in EXECUTIVE_TICKET_ROLE_IDS:
                 role = guild.get_role(role_id)
@@ -3826,6 +3918,13 @@ class DeltaBot(commands.Bot):
                                                   reason="CEO/COO access to all HelpDesk tickets")
                 except (discord.Forbidden, discord.HTTPException) as exc:
                     log.warning("Could not update executive access for ticket %s: %s", channel.id, exc)
+
+        log.info("Partnership privacy reconciliation: %d secured, %d failed", secured, failed)
+        bypass_roles = [role.name for role in guild.roles if role.permissions.administrator and role.id != ADMIN_ROLE_ID and not role.managed]
+        if bypass_roles:
+            log.warning("Partnership privacy: Administrator bypass is possible via roles: %s", ", ".join(bypass_roles))
+        else:
+            log.info("Partnership privacy: no non-founder unmanaged Administrator roles found.")
 
     def _validate_startup_configuration(self, guild: discord.Guild | None) -> None:
         """Log every invalid Discord resource ID without stopping the bot."""
@@ -3975,6 +4074,8 @@ class DeltaBot(commands.Bot):
         if channel_id in {SERVER_LOG_CHANNEL_ID, TRANSCRIPT_CHANNEL_ID}:
             return True
         channel = self.get_channel(channel_id)
+        if is_partnership_ticket(channel) or getattr(channel, "topic", None) == PARTNERSHIP_ARCHIVE_TOPIC:
+            return True
         parent = getattr(channel, "parent", None)
         return any(
             getattr(item, "id", None) in {SERVER_LOG_CHANNEL_ID, TRANSCRIPT_CHANNEL_ID}
@@ -4098,6 +4199,8 @@ class DeltaBot(commands.Bot):
                     return
         # Message deletes have separate gateway logs; this records the moderator action.
         target = entry.target
+        if is_partnership_ticket(target) or getattr(target, "topic", None) == PARTNERSHIP_ARCHIVE_TOPIC:
+            return
         actor = entry.user
         details = [
             f"**Action:** {action.replace('_', ' ').title()}",
