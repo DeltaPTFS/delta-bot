@@ -32,7 +32,7 @@ def support_instructions_for(title: str) -> str:
     if "Partner Request" in title or "Partnership" in title:
         return (
             BASE_SUPPORT_INSTRUCTIONS
-            + f"\n4. For **partnership requests**, ping {GREY_R_MENTION} and {RAY_C_MENTION}."
+            + "\n4. **Founders only:** Do not add or share this ticket with non-founders."
         )
     return BASE_SUPPORT_INSTRUCTIONS
 
@@ -81,6 +81,14 @@ else:
         if value is not None:
             lines.append(f"{marker} {value}")
         return "\n".join(lines)
+
+    def _is_partnership_ticket(channel) -> bool:
+        if isinstance(channel, discord.Thread):
+            channel = channel.parent
+        return isinstance(channel, discord.TextChannel) and (
+            _get_topic_value(channel.topic or "", DM_TICKET_CATEGORY_MARKER) == "partnership_requests"
+            or (_is_ticket_channel(channel) and channel.name.startswith("partnership-"))
+        )
 
     def _is_ticket_channel(channel: discord.TextChannel) -> bool:
         topic = channel.topic or ""
@@ -166,6 +174,8 @@ else:
         user = interaction.user
         channel = interaction.channel
         guild = interaction.guild
+        if _is_partnership_ticket(channel):
+            return  # Never copy partnership command arguments to general logs.
 
         description = [
             f"**Command:** `/{command_name}`",
@@ -200,6 +210,8 @@ else:
         owner_id: str | None,
         color: int,
     ) -> None:
+        if _is_partnership_ticket(channel):
+            return  # Founder-only channel retains its own claim record.
         sender = getattr(interaction.client, "_send_server_log", None)
         description = (
             f"**Ticket:** {channel.mention} (`{channel.id}`)\n"
@@ -227,7 +239,7 @@ else:
         if not isinstance(channel, discord.TextChannel) or not isinstance(member, discord.Member):
             await _reply_once(interaction, f"Use `{source}` inside a ticket channel.")
             return
-        if not any(_member_has_role(member, role_id) for role_id in {STAFF_ROLE_ID, *EXECUTIVE_TICKET_ROLE_IDS}):
+        if (_is_partnership_ticket(channel) and not _is_admin(member)) or (not _is_partnership_ticket(channel) and not any(_member_has_role(member, role_id) for role_id in {STAFF_ROLE_ID, *EXECUTIVE_TICKET_ROLE_IDS})):
             await _reply_once(interaction, "Only authorized Delta support staff can claim tickets.")
             return
 
@@ -252,6 +264,9 @@ else:
                 await _reply_once(interaction, "This command can only be used inside a customer ticket channel.")
                 return
 
+            if _is_partnership_ticket(fresh_channel) and not _is_admin(member):
+                await _reply_once(interaction, "Only Founders may claim partnership tickets.")
+                return
             topic = fresh_channel.topic or ""
             owner_id = _get_topic_value(topic, DM_TICKET_OWNER_MARKER)
             claimed_id = _get_topic_value(topic, DM_TICKET_CLAIM_MARKER)
@@ -443,7 +458,7 @@ else:
             **kwargs: Any,
         ) -> Any:
             channel = await _original_create_text_channel(self, name, *args, **kwargs)
-            if isinstance(channel, discord.TextChannel) and _is_ticket_channel(channel):
+            if isinstance(channel, discord.TextChannel) and _is_ticket_channel(channel) and not _is_partnership_ticket(channel):
                 owner_id = _get_topic_value(channel.topic or "", DM_TICKET_OWNER_MARKER)
                 category_key = _get_topic_value(channel.topic or "", DM_TICKET_CATEGORY_MARKER)
                 client = self._state._get_client()
@@ -477,7 +492,7 @@ else:
             *args: Any,
             **kwargs: Any,
         ) -> Any:
-            if _is_ticket_channel(self):
+            if _is_ticket_channel(self) and not _is_partnership_ticket(self):
                 owner_id = _get_topic_value(self.topic or "", DM_TICKET_OWNER_MARKER)
                 category_key = _get_topic_value(self.topic or "", DM_TICKET_CATEGORY_MARKER)
                 reason = kwargs.get("reason") or "No reason provided."
@@ -537,19 +552,6 @@ else:
                     if isinstance(possible_embed, discord.Embed) and _apply_support_instruction_update(possible_embed):
                         support_embed = possible_embed
                         break
-
-            if support_embed is not None and "Partner Request" in (support_embed.title or ""):
-                existing_content = kwargs.get("content")
-                partnership_ping = (
-                    f"{GREY_R_MENTION} {RAY_C_MENTION} "
-                    "Partnership request opened — please review this ticket."
-                )
-                kwargs["content"] = (
-                    f"{existing_content}\n{partnership_ping}"
-                    if existing_content
-                    else partnership_ping
-                )
-                kwargs["allowed_mentions"] = discord.AllowedMentions(users=True, roles=True)
 
             return await _original_text_channel_send(self, *args, **kwargs)
 
